@@ -101,17 +101,17 @@ static float row_base(float y, const char *icon, uint32_t tint, const char *labe
 static void nav_row(float y, const char *icon, uint32_t tint, const char *label, const char *sub, int page) { rres = 80; row_base(y, icon, tint, label, sub, RH); icon_draw("ph_chev", gx + gw - 26 - 32, y + RH / 2 - 16, 32, WHITE_A(100)); hit_act(gx, y, gw, RH, page_act, page, 0); }
 /* a switch: the key holds "true" / "false" */
 static const char *swKeys[16]; static int nsw;
-static void sw_act(int i, int b) { (void)b; const char *k = swKeys[i]; int def = strcmp(k, "nerdStats") != 0 && strcmp(k, "dlWifi") != 0 && strcmp(k, "seekPreviewsTorrent") != 0; /* (the ones off unless switched on) */ store_set(k, store_bool(k, def) ? "false" : "true"); if (!strcmp(k, "accent")) accent_apply(); if (!strcmp(k, "dlHdr")) store_set("dlQuality", "custom");
+static void sw_act(int i, int b) { (void)b; const char *k = swKeys[i]; int def = strcmp(k, "nerdStats") != 0 && strcmp(k, "dlWifi") != 0 && strcmp(k, "seekPreviewsTorrent") != 0 && strcmp(k, "videoCacheMobile") != 0; /* (the ones off unless switched on) */ store_set(k, store_bool(k, def) ? "false" : "true"); if (!strcmp(k, "accent")) accent_apply(); if (!strcmp(k, "dlHdr")) store_set("dlQuality", "custom"); if (!strcmp(k, "videoCacheMobile")) { extern void p2p_cache_changed(void); extern void vcache_settings_changed(void); p2p_cache_changed(); vcache_settings_changed(); }
   if (!strcmp(k, "traktRows") || !strcmp(k, "traktMarks") || !strcmp(k, "traktCw")) board_invalidate(); } /* (Trakt's rows, marks and pauses come and go on Home) */
 static void sw_row(float y, const char *label, const char *sub, const char *key, int def) { rres = 124; row_base(y, NULL, 0, label, sub, RH); switch_draw(gx + gw - 26 - 82, y + RH / 2 - 23, store_bool(key, def)); if (nsw < 16) { swKeys[nsw] = key; hit_act(gx, y, gw, RH, sw_act, nsw, 0); nsw++; } }
 /* a choice among options: a sheet */
-static const char *chKeys[16]; static const Opt *chOpts[16]; static int chN[16], nch;
+static const char *chKeys[24]; static const Opt *chOpts[24]; static const char *chDef[24]; static int chN[24], nch;
 static double arPickAt; /* the Arabic font being picked (its list up, or just picked): the preview's line in Arabic */
-static void ch_pick(int i) { if (i < 0 || i >= S.pickN) return; store_set(chKeys[S.pickKey], S.pickOpts[i].v); if (!strcmp(chKeys[S.pickKey], "p2pTcpOnly")) { extern void p2p_connections_changed(void); p2p_connections_changed(); } if (!strcmp(chKeys[S.pickKey], "defaultAudioTrack")) store_set("enableDefaultAudioTrack", strcmp(S.pickOpts[i].v, "orig") ? "true" : "false"); /* (kept for older TVs and builds) */ if (!strcmp(chKeys[S.pickKey], "subsFontAr")) arPickAt = app_now(); if (!strcmp(chKeys[S.pickKey], "dlMaxRes") || !strcmp(chKeys[S.pickKey], "dlRate")) store_set("dlQuality", "custom"); /* (a choice of its own: the profile is theirs) */ if (!strcmp(chKeys[S.pickKey], "accent")) accent_apply(); }
+static void ch_pick(int i) { if (i < 0 || i >= S.pickN) return; store_set(chKeys[S.pickKey], S.pickOpts[i].v); if (!strcmp(chKeys[S.pickKey], "p2pTcpOnly")) { extern void p2p_connections_changed(void); p2p_connections_changed(); } if (!strcmp(chKeys[S.pickKey], "videoCache")) { extern void p2p_cache_changed(void); extern void vcache_settings_changed(void); p2p_cache_changed(); vcache_settings_changed(); } if (!strcmp(chKeys[S.pickKey], "defaultAudioTrack")) store_set("enableDefaultAudioTrack", strcmp(S.pickOpts[i].v, "orig") ? "true" : "false"); /* (kept for older TVs and builds) */ if (!strcmp(chKeys[S.pickKey], "subsFontAr")) arPickAt = app_now(); if (!strcmp(chKeys[S.pickKey], "dlMaxRes") || !strcmp(chKeys[S.pickKey], "dlRate")) store_set("dlQuality", "custom"); /* (a choice of its own: the profile is theirs) */ if (!strcmp(chKeys[S.pickKey], "accent")) accent_apply(); }
 #define AR_SAMPLE "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7" /* (the Arabic fonts' sample, the same word everywhere: مرحبا) */
 static int font_wt(const char *key, const char *v, int w) { if (!strcmp(key, "subsFont")) return text_sub_weight(w, atoi(v), 0); if (!strcmp(key, "subsFontAr")) return text_sub_weight(w, 0, atoi(v)); return w; } /* a font's own name drawn in it */
 void choices_weights(const int *wt, int n); int choices_up(void);
-static void ch_act(int i, int b) { (void)b; S.pickKey = i; S.pickOpts = chOpts[i]; S.pickN = chN[i]; const char *lines[20]; static char lbuf[20][96]; int wts[20]; const char *cur = store_get(chKeys[i], chOpts[i][0].v); int c = 0, ar = !strcmp(chKeys[i], "subsFontAr");
+static void ch_act(int i, int b) { (void)b; S.pickKey = i; S.pickOpts = chOpts[i]; S.pickN = chN[i]; const char *lines[20]; static char lbuf[20][96]; int wts[20]; const char *cur = store_get(chKeys[i], chDef[i] ? chDef[i] : chOpts[i][0].v); int c = 0, ar = !strcmp(chKeys[i], "subsFontAr");
   for (int k = 0; k < chN[i] && k < 20; k++) { lines[k] = T(chOpts[i][k].lb); wts[k] = font_wt(chKeys[i], chOpts[i][k].v, 600); if (wts[k] == 600) wts[k] = 0; if (ar) { snprintf(lbuf[k], sizeof lbuf[k], "%s  " AR_SAMPLE, lines[k]); lines[k] = lbuf[k]; } if (!strcmp(chOpts[i][k].v, cur)) c = k; } /* (a font: each name in itself, an Arabic one with a word in it) */
   choices_open("", lines, chN[i] < 20 ? chN[i] : 20, c, ch_pick); choices_weights(wts, chN[i] < 20 ? chN[i] : 20); if (ar) arPickAt = app_now(); }
 /* a value at a row's right: its room, so the name beside it never runs into it (the name shrinks, then takes two lines;
@@ -123,7 +123,7 @@ static void ch_row(float y, const char *label, const char *sub, const char *key,
   char lb2[120]; if (!strcmp(key, "subsFontAr")) { snprintf(lb2, sizeof lb2, "%s  " AR_SAMPLE, lb); lb = lb2; } /* (a font's value in itself; an Arabic one with a word in it) */
   float vw = value_room(lb, font_wt(key, cur, 600)); row_base(y, NULL, 0, label, sub, RH);
   text_draw(lb, gx + gw - 26 - 32 - 8, y + RH / 2 - text_line_height(vpx) / 2.0f, vpx, font_wt(key, cur, 600), ACC2, 0, vw + 1, ALIGN_END); icon_draw("ph_chev", gx + gw - 26 - 32, y + RH / 2 - 16, 32, WHITE_A(100));
-  if (nch < 16) { chKeys[nch] = key; chOpts[nch] = o; chN[nch] = n; hit_act(gx, y, gw, RH, ch_act, nch, 0); nch++; } }
+  if (nch < 24) { chKeys[nch] = key; chOpts[nch] = o; chDef[nch] = def; chN[nch] = n; hit_act(gx, y, gw, RH, ch_act, nch, 0); nch++; } }
 /* the audio language, in Playback: Original (each film's own track, as it starts) first and by default, a brief line under
    it; else a language, picked by itself when a film has it (as the TVs, main b16ba972: the old Auto audio track switch
    folded in, off was Original) */
@@ -132,7 +132,7 @@ static void aud_row(float y) { static Opt AUDO[N(LANGS)]; static int made; if (!
   const char *cur = store_get("defaultAudioTrack", "orig"); int orig = !strcmp(cur, "orig"); const char *lb = cur; for (int k = 0; k < (int)N(LANGS); k++) if (!strcmp(AUDO[k].v, cur)) lb = T(AUDO[k].lb);
   float vw = value_room(lb, 600); rowSubOk = orig; row_base(y, "st_audio", TINT_ORANGE, T("Default audio language"), orig ? T("Each film in its own language") : NULL, RH);
   text_draw(lb, gx + gw - 26 - 32 - 8, y + RH / 2 - text_line_height(vpx) / 2.0f, vpx, 600, ACC2, 0, vw + 1, ALIGN_END); icon_draw("ph_chev", gx + gw - 26 - 32, y + RH / 2 - 16, 32, WHITE_A(100));
-  if (nch < 16) { chKeys[nch] = "defaultAudioTrack"; chOpts[nch] = AUDO; chN[nch] = N(LANGS); hit_act(gx, y, gw, RH, ch_act, nch, 0); nch++; } }
+  if (nch < 24) { chKeys[nch] = "defaultAudioTrack"; chOpts[nch] = AUDO; chDef[nch] = "orig"; chN[nch] = N(LANGS); hit_act(gx, y, gw, RH, ch_act, nch, 0); nch++; } }
 static float act_row(float y, const char *icon, uint32_t tint, const char *label, const char *sub, HitFn act, int a) { row_base(y, icon, tint, label, sub, RH); if (act) { icon_draw("ph_chev", gx + gw - 26 - 32, y + RH / 2 - 16, 32, WHITE_A(100)); hit_act(gx, y, gw, RH, act, a, 0); } return RH; }
 static float head(float y, const char *t) { text_draw(t, PAD + 12, y + 10, F_SMALL, 800, TXT3, 0.6f, 0, ALIGN_START); return 54; }
 
@@ -625,6 +625,13 @@ static float page_body(int pg, float y, const char **titleOut) { const char *tit
       grp(y, 2); /* their own pages, inside Playback */
       nav_row(y, "st_subs", TINT_BLUE, T("Subtitles"), NULL, P_SUBS); y += RH;
       aud_row(y); y = grp_end(); /* (the audio language itself, no page of its own) */
+      { static const Opt VC[] = { { "off", "Off" }, { "smart", "Up to 2 GB" }, { "4gb", "Up to 4 GB" }, { "full", "Full film" } };
+        int vcOn = strcmp(store_get("videoCache", "smart"), "off") != 0;
+        grp(y, vcOn ? 2 : 1);
+        ch_row(y, T("Video cache"), NULL, "videoCache", VC, N(VC), "smart"); y += RH;
+        if (vcOn) { sw_row(y, T("Cache on mobile data"), NULL, "videoCacheMobile", 0); y += RH; }
+        y = grp_end();
+        y = soft_hint(y, vcOn, T("Caches the playing video to phone storage for instant seeking. Cleared when the player closes."), 2); }
       { static const Opt TC[] = { { "auto", "Automatic" }, { "tcp", "TCP only" } }; grp(y, 1); ch_row(y, T("Torrent connections"), NULL, "p2pTcpOnly", TC, N(TC), "auto"); y = grp_end(); } /* (TCP only: torrents on some mobile 4G / 5G routers) */
       break; }
     case P_SUBS: title = T("Subtitles"); y = sub_preview(y); grp(y, 11);
@@ -731,6 +738,7 @@ static void s_draw(void) {
   gfx_offset_push(dir * 90 * (1 - pa.v), 0); gfx_opacity_push(0.2f + 0.8f * pa.v);
   { static int slid; int slide = under || pa.v < 0.999f || sbX > 0.5f; float app_ambient_k(void); float ak = app_ambient_k(); ph_glass_grab_page(slide || slid || (ak > 0.001f && ak < 0.999f)); slid = slide; } /* (and while its glows fade in, coming from Home: the cards follow the fade, never brighten in steps) */ /* (the frame after a slide grabbed fresh too: the copy made during it held the list under the page, white cards for 0.25 s) */ /* (the page under the cards, for their glass: kept while it is only the page's glows, fresh while a page slides) */
   float y = INS_T + 150 - v->pos; const char *title = T("Settings");
+  nsw = nch = 0;
   subPrevOn = 0; phone_col_push(1100); y = page_body(S.page, y, &title);
   if (subPrevOn) { float ph = (SB_W - 2 * PAD) * 9 / 16, pin = INS_T + 96; sub_preview_draw(ph < SB_H * 0.42f && subPrevY < pin ? pin : subPrevY); } /* (Subtitles: its preview pinned under the bar while the rows under it scroll, where it is short enough to) */
   phone_col_pop(); /* (sideways, a tablet: a readable width, in the middle) */

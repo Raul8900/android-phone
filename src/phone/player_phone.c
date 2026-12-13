@@ -14,6 +14,7 @@
 #include <math.h>
 #include "phone/phone.h"
 #include "core/p2p.h"
+#include "core/vcache.h"
 #include "core/keys.h"
 #include "core/i18n.h"
 #include "core/store.h"
@@ -57,14 +58,42 @@ static int phit_at(float x, float y) { for (int i = nhit - 1; i >= 0; i--) { PHi
 
 #include "core/seekprev.h"
 static void prev_pic(double t, float cx, float bottom, float a); static void prev_focus(void); static int prev_strip(double t, double from, int showDelta, float a); static Tween seekK; static double seekStartAt; static double stripT = -1, stripFrom; static int stripDelta; /* (seek previews, below; when this seek began: the hint shows a moment, then goes) */
-static Tween uiA, lockA, bubA, lvlA, jumpA, panA; static int locked, lvlKind, jumpDir, jumps, panel; static float lvl, scrubT; static double lockShownAt, jumpAt, hideAt;
+static Tween uiA, lockA, bubA, lvlA, jumpA, panA; static int locked, lvlKind, jumpDir, jumps, panel; static float lvl; static double scrubT, lockShownAt, jumpAt, hideAt;
 static SbRect pillR[10], orgR; static int shownKind, srcF = -1, infoRow = -1; static Tween infoA; static double downAt; /* pillR: where each pill was drawn (a panel grows from it); srcF: the addon shown (-1 all); infoRow: the stream whose details are up */
 static struct { float x, y, w, h; int i; } holds[64]; static int nholds;
 static Scroll panV, panV2, tabV; static float splitX = -1; static Scroll *dragV; /* panV2: the right one of two lists side by side (each scrolls on its own); splitX: where they part */ static float speed = 1; static int subStyle; /* the subtitles' "Sync & style" tab */
-static int seekHeld; static Tween seekDim; /* the film paused by a seek (to play on once it lands), the shade over it meanwhile */
+static int seekHeld, lastSeekFast; static Tween seekDim; /* the film paused by a seek (to play on once it lands), the shade over it meanwhile */
+static double waitAt, lastT, movedAt, lastSeek, mvFrom; static int pend; /* wait/spinner state (reset on every new video / source switch) */
+static VcacheStats vcs; static double vcAt = -9, p2pF = 0; static int vcHas = 0; /* seek-bar cache bar snapshot */
 extern int player_now(Item *it, char *vid, size_t vcap, const Stream **st);
 static int playing_local(void) { Item it; char v[96]; const Stream *st; return player_now(&it, v, sizeof v, &st) && !strncmp(st->url, "file:", 5); } /* a file on the phone: seeks land at once */
-static void hold_for_seek(void) { if (playing_local()) return; /* (nothing to wait for: it plays on, no shade) */ if (!player_paused() && player_live()) { video_pause(); seekHeld = 1; } tween_to(&seekDim, 1, 0.15f, EASE_CSS_EASE); }
+static int seek_cached_at(double t) {
+  if (playing_local()) return 1;
+  double d = player_dur();
+  if (d > 0 && vcache_active()) {
+    double f = t / d;
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    if (vcache_has_frac(f)) return 1;
+  }
+  return 0;
+}
+static int seek_step(void);
+static double jump_target(int dir) {
+  double d = player_dur(), t = player_time() + dir * seek_step();
+  if (t < 0) t = 0;
+  if (d > 0 && t > d) t = d;
+  return t;
+}
+static void hold_for_seek(void) {
+  if (playing_local() || player_paused()) return; /* local or already paused: nothing to pause or dim */
+  if (player_live()) { video_pause(); seekHeld = 1; }
+  tween_to(&seekDim, 1, 0.15f, EASE_CSS_EASE);
+}
+static void release_seek_hold(int resumePlay) {
+  if (seekHeld) { seekHeld = 0; if (resumePlay) video_play(); }
+  tween_to(&seekDim, 0, 0.2f, EASE_CSS_EASE);
+}
 static float cF, cV, cDX, cTX, cTY, cS = 1, cR; static int cMode, cDir = 1; /* cDir: swiped down (1) or up (-1) */ /* swiped down: how far (0..1, the screen's 0.8), its speed, the finger across; the card's offset, scale, corners; 0 idle, 1 held, 2 home, 3 out, 4 gone */
 static float closeShade; /* how far the film has given way to the app's colour (the card's own motion: cF above) */
 void video_drag(float tx, float ty, float k);
@@ -170,9 +199,16 @@ static void dl_card(const Item *it, const char *vid, int ds, float pr) {
   gfx_clip_pop(); gfx_opacity_pop(); }
 static void a_lock(int a, int b) { (void)a; (void)b; locked = 1; lockShownAt = app_now(); ui_show(0); }
 static double playTapAt; /* the play button pressed by hand (a seek's wait ends with it) */
-static void a_play(int a, int b) { (void)a; (void)b; playTapAt = app_now(); player_toggle_play(); keep(); }
+static void a_play(int a, int b) { (void)a; (void)b; playTapAt = app_now();
+  if (seekHeld) { /* UI showed Pause while held for an uncached seek: user tapped Pause -> stay paused */
+    release_seek_hold(0);
+    if (!player_paused()) video_pause();
+  } else {
+    player_toggle_play();
+  }
+  keep(); }
 static int can_seek(void);
-static void a_jump(int dir, int b) { (void)b; if (!can_seek()) return; hold_for_seek(); player_seek_dir(dir); seekAt = app_now(); keep(); btnJumps = btnDir == dir && app_now() - btnAt < 1.2 ? btnJumps + 1 : 1; btnDir = dir; btnAt = app_now(); tween_set(&btnA, 0); tween_to(&btnA, 1, 0.45f, EASE_OUT); pplat_haptic(); }
+static void a_jump(int dir, int b) { (void)b; if (!can_seek()) return; lastSeekFast = seek_cached_at(jump_target(dir)); if (!lastSeekFast) hold_for_seek(); player_seek_dir(dir); if (lastSeekFast) release_seek_hold(1); seekAt = app_now(); keep(); btnJumps = btnDir == dir && app_now() - btnAt < 1.2 ? btnJumps + 1 : 1; btnDir = dir; btnAt = app_now(); tween_set(&btnA, 0); tween_to(&btnA, 1, 0.45f, EASE_OUT); pplat_haptic(); }
 static double aspAt = -9; static Tween aspK; /* the size just changed: its name shown a moment in its pill */
 static void a_size(int a, int b) { (void)a; (void)b; player_next_aspect(); keep(); aspAt = app_now(); }
 static void a_next(int a, int b) { (void)a; (void)b; player_next(); }
@@ -599,11 +635,13 @@ void phone_player_draw(void) {
   tween_tick(&uiA, phDt); tween_tick(&panA, phDt);
   tween_to(&lockA, locked && app_now() - lockShownAt < 2.5 ? 1 : 0, 0.2f, EASE_CSS_EASE); tween_tick(&lockA, phDt);
   tween_tick(&bubA, phDt); tween_tick(&pressA, phDt); tween_tick(&btnA, phDt); tween_tick(&lvlA, phDt); tween_tick(&jumpA, phDt);
-  { extern int player_waiting_picture(void); static double waitAt; static double lastT, movedAt; double tn = player_time(); if (fabs(tn - lastT) > 0.001) movedAt = app_now(); lastT = tn;
-    int seeking = !playing_local() && app_now() - seekAt < 6 && app_now() - movedAt > 0.12; /* (a file on the phone: never a wait shown for a seek) */ /* a seek on its way: the wait shows at once */
-    /* a seek on a stream is under way from the tap until the film moves on from there (however long the source takes):
+  { extern int player_waiting_picture(void); double tn = player_time(); if (fabs(tn - lastT) > 0.001) movedAt = app_now(); lastT = tn;
+    int fast = playing_local() || lastSeekFast;
+    int seeking = !fast && (play || seekHeld) && app_now() - seekAt < 6 && app_now() - movedAt > 0.12; /* (a file, cached stretch, or paused seek: never a forced wait shown) */
+    /* a seek on a playing uncached stream is under way from the tap until the film moves on from there:
        the wait shows at once and stays, never the play sign of the hold it is paused in; a pause by hand ends it */
-    static double lastSeek, mvFrom; static int pend; if (seekAt != lastSeek) { lastSeek = seekAt; pend = !playing_local(); mvFrom = 0; }
+    if (seekAt != lastSeek) { lastSeek = seekAt; pend = !fast && (play || seekHeld); mvFrom = 0; }
+    if (heldT >= 0 && (fabs(tn - heldT) < 1.5 || app_now() > heldUntil)) heldT = -1; /* outside uiA fade: heldT always clears even if controls auto-hid */
     if (pend) { if (playTapAt > seekAt) pend = 0; /* (paused or played by hand meanwhile; never the player's own pause-and-go around the seek) */
       else if (app_now() - movedAt < 0.6 && app_now() - seekAt > 0.6 && !seekHeld) { if (!mvFrom) mvFrom = app_now(); else if (app_now() - mvFrom > 0.7) pend = 0; } else mvFrom = 0; if (app_now() - seekAt > 90) pend = 0; } /* (the time may move a few times a second: gaps under 0.6 s are still moving; never held past 90 s) */ /* (moving again for a moment: landed) */
     int w = player_live() && (play || pend) && (pend || (seeking && app_now() - seekAt > 0.25) || (player_waiting_picture() && app_now() - movedAt > 0.3)); if (!w) waitAt = 0; else if (seeking || pend) waitAt = app_now() - 1; /* after a seek: as soon as the picture is seen waiting */ /* the time moving again: gone at once, whatever the player still says */ else if (!waitAt) waitAt = app_now();
@@ -658,7 +696,7 @@ void phone_player_draw(void) {
     gfx_scale_pop(); gfx_opacity_pop(); if (midA.v < 0.5f) nhit = midHits; /* hidden: not tappable either */
     /* the bottom: slides down as it goes */
     gfx_offset_push(0, (1 - a) * 190);
-    double d = player_dur(), pt = player_time(); if (heldT >= 0 && (fabs(pt - heldT) < 1.5 || app_now() > heldUntil)) heldT = -1;
+    double d = player_dur(), pt = player_time();
     double t = G.mode == 4 || G.mode == 1 ? scrubT : heldT >= 0 ? heldT : pt; /* (no jump back while the seek lands) */ float x0 = barX0(), x1 = barX1(), by = barY(), bw = x1 - x0;
     int lv = live_now(); /* a live broadcast: LIVE in red where the time left was, the bar full, no knob */
     char tl[24], tr[24]; fmt(t, tl, sizeof tl); fmt(d > t ? d - t : 0, tr + 1, sizeof tr - 1); tr[0] = '-'; if (d <= 0) snprintf(tr, sizeof tr, "--:--");
@@ -670,6 +708,20 @@ void phone_player_draw(void) {
     gfx_rrect(x0, by - th / 2, bw, th, th / 2, WHITE_A(55));
     { Item it_; char v_[SB_VID]; const Stream *s_; float ph_dl_fraction(const char *id, const char *vid); float fd = player_now(&it_, v_, sizeof v_, &s_) ? ph_dl_fraction(it_.id, v_) : -1; /* a download of it, in order: the part on the phone */
       if (fd > 0 && fd < 1) gfx_rrect(x0, by - th / 2, bw * fd, th, th / 2, col_alpha(ACC2 | 0xff000000u, 0.45f)); }
+    { double nowC = app_now();
+      if (nowC - vcAt >= 0.25 || nowC < vcAt) {
+        vcAt = nowC;
+        vcHas = vcache_stats(&vcs);
+        p2pF = vcHas ? 0 : p2p_cached_frac();
+      }
+      if (vcHas && vcs.size > 0 && vcs.nrg > 0) {
+        for (int q = 0; q < vcs.nrg; q++) {
+          float cx0 = x0 + bw * clampf(vcs.rg[q][0], 0, 1), cx1 = x0 + bw * clampf(vcs.rg[q][1], 0, 1);
+          if (cx1 - cx0 >= 3) gfx_rrect(cx0, by - th / 2, cx1 - cx0, th, th / 2, col_alpha(ACC2 | 0xff000000u, 0.42f));
+        }
+      } else if (p2pF > 0.005) {
+        gfx_rrect(x0, by - th / 2, bw * (float)clampf((float)p2pF, 0, 1), th, th / 2, col_alpha(ACC2 | 0xff000000u, 0.36f));
+      } }
     gfx_rrect(x0, by - th / 2, bw * pb, th, th / 2, WHITE_A(90)); gfx_rrect(x0, by - th / 2, bw * pd, th, th / 2, ACC);
     if (d > 0) { extern int player_marks(double *s, double *e, int max); double ms[3], me[3]; int nm = player_marks(ms, me, 3); /* the intro, the recap, the credits: marked on the bar */
       for (int q = 0; q < nm; q++) { float mx0 = x0 + bw * (float)clampf((float)(ms[q] / d), 0, 1), mx1 = x0 + bw * (float)clampf((float)(me[q] / d), 0, 1); if (mx1 - mx0 < 6) mx1 = mx0 + 6;
@@ -803,7 +855,7 @@ static int prev_strip(double t, double from, int showDelta, float a) {
 static void prev_focus(void) { static double last = -9; static int lastMode; int on = G.mode == 4 || G.mode == 1; double f = on ? scrubT : -1; /* (told only as it moves: the threads woken a few times a second, not every frame) */
   if (on != (lastMode != 0) || (on && fabs(f - last) > 0.4) || (on && G.mode != lastMode)) { sp_focus(f, G.mode == 1); last = f; lastMode = on ? G.mode : 0; } }
 static int can_seek(void) { extern int player_failed(void); return player_live() && !player_failed(); } /* a seek only once the film is up: never while its loading card shows */
-static void seek_here(double t) { if (!can_seek()) return; hold_for_seek(); player_seek_to(t); seekAt = app_now(); heldT = t; heldUntil = app_now() + 5; }
+static void seek_here(double t) { if (!can_seek()) return; lastSeekFast = seek_cached_at(t); if (!lastSeekFast) hold_for_seek(); player_seek_to(t); if (lastSeekFast) release_seek_hold(1); seekAt = app_now(); heldT = t; heldUntil = app_now() + (lastSeekFast ? 1.5 : 5); }
 static void pinch_set(const char *m) { extern void player_set_aspect(const char *m); if (!*m) return; int changed = strcmp(m, player_aspect()) != 0; player_set_aspect(m); { void video_size_mode(const char *mode); video_size_mode(m); }
   if (changed) { toast(!strcmp(m, "fill") ? T("Fill the screen") : !strcmp(m, "zoom") ? T("Zoom") : T("Original"), 900, NULL); pplat_haptic(); } }
 float phone_subs_room(void) { float pw = SB_W * 0.52f > 1200 ? 1200 : SB_W * 0.52f, px = SB_W - pw - 20, k = clampf(panA.v, 0, 1), full = SB_W - 80, free = px - 60; return full + (free - full) * k; } /* the width the subtitles may take: the screen, or the room left of an open tray */
@@ -824,7 +876,7 @@ int phone_player_finger(const SDL_Event *e) {
     if (posA.to > 0.5f) { G.on = 1; G.mode = 21; G.x0 = G.x = G.lx = x; G.y0 = G.y = G.ly = y; G.v0 = player_sub_pos(); posAt = app_now(); return 1; } /* the Position card open: a finger anywhere on the picture moves them */
     if (dlyR.w > 0 && dlyA.to > 0.5f && x >= dlyR.x && x < dlyR.x + dlyR.w && y >= dlyR.y && y < dlyR.y + dlyR.h + 20) { G.on = 1; G.mode = 9; G.x0 = G.x = G.lx = x; G.y0 = G.y = G.ly = y; dlyAt = app_now(); return 1; }
     if (locked) { lockHold = hypotf(x - LOCKX, y - TOPY) < TOPR + 30 && lockA.v > 0.5f ? app_now() : 0; if (!lockHold) lockShownAt = app_now(); if (lockHold) pplat_haptic(); } G.on = 1; G.x0 = G.x = G.lx = x; G.y0 = G.y = G.ly = y; G.t0 = G.lt = now; keep();
-    if (!locked && on_bar(x, y) && can_seek()) { G.mode = 4; hold_for_seek(); double d = player_dur(); scrubT = (float)(d > 0 ? clampf((x - barX0()) / (barX1() - barX0()), 0, 1) * d : 0); }
+    if (!locked && on_bar(x, y) && can_seek()) { G.mode = 4; double d = player_dur(); scrubT = d > 0 ? (double)clampf((x - barX0()) / (barX1() - barX0()), 0, 1) * d : 0; if (!seek_cached_at(scrubT)) hold_for_seek(); }
     else if (!locked && in_panel(x, y) && TD.on != 3 && y < 20 + 120 && !(x > SB_W - 20 - 72 - 60)) { G.mode = 12; } /* the tray's title: taken any way once the finger moves (the x stays a tap) */
     else if (!locked && in_panel(x, y) && panel == 9 && chTabY > 0 && y >= chTabY && y < chTabY + 66) { G.mode = 31; tabV.drag = 1; tabV.vel = 0; downAt = app_now(); } /* the channels' pills: sideways */
     else if (!locked && in_panel(x, y)) { G.mode = 5; dragV = splitX > 0 && x > splitX ? &panV2 : &panV; dragV->drag = 1; dragV->vel = 0; downAt = app_now(); }
@@ -845,16 +897,16 @@ int phone_player_finger(const SDL_Event *e) {
     if (G.mode == 21) { float nv = G.v0 + (G.y0 - y) / (SB_H * 0.45f) * 28.0f; nv = roundf(nv < 2 ? 2 : nv > 30 ? 30 : nv); if (nv != roundf(player_sub_pos())) { player_sub_pos_set(nv); posSwiped = 1; pplat_haptic_k(HK_TICK, 0.35f); } posAt = app_now(); return 1; } /* up and down: a percent per step (the whole range in about half the screen's height) */ /* up and down: a percent per tick */
     if (G.mode == 9) { float dy = y - G.y0; dlyDY = dy < 0 ? dy : dy * 0.15f; dlyAt = app_now(); return 1; } /* the card follows the finger up */
     if (G.mode == 6) { if (Z.two) { void video_pinch(float k); video_pinch(hypotf(Z.x2 - G.x, Z.y2 - G.y) / Z.d0); } return 1; }
-    if (G.mode == 4) { double d = player_dur(); scrubT = (float)(d > 0 ? clampf((x - barX0()) / (barX1() - barX0()), 0, 1) * d : 0); keep(); }
+    if (G.mode == 4) { double d = player_dur(); scrubT = d > 0 ? (double)clampf((x - barX0()) / (barX1() - barX0()), 0, 1) * d : 0; keep(); }
     else if (G.mode == 5) { float d = G.ly - y; if (dragV->pos < 0 || dragV->pos > dragV->max) d *= 0.4f; dragV->pos += d; float dt = (float)(now - G.lt); if (dt > 0.001f) G.vel = G.vel * 0.3f + d / dt * 0.7f; }
     else if (!G.mode && hypotf(dx, dy) > 24 && !panel) {
       { extern int player_live_channel(void); if (fabsf(dx) > fabsf(dy) && player_live_channel() && player_live() && live_lineup_n() > 1) { G.mode = 30; G.lx = x; G.lt = now; return 1; } } /* a channel: sideways goes to the next or the one before */
       if (fabsf(dx) > fabsf(dy) && !can_seek()) G.mode = 8; /* (loading: a sideways slide does nothing) */
-      else if (fabsf(dx) > fabsf(dy)) { G.mode = 1; hold_for_seek(); G.scrub0 = player_time(); scrubT = (float)G.scrub0; tween_to(&bubA, 1, 0.15f, EASE_CSS_EASE); } /* (the controls stay as they were: hidden, the bubble alone says where) */
+      else if (fabsf(dx) > fabsf(dy)) { G.mode = 1; G.scrub0 = player_time(); scrubT = G.scrub0; if (!seek_cached_at(G.scrub0)) hold_for_seek(); tween_to(&bubA, 1, 0.15f, EASE_CSS_EASE); } /* (the controls stay as they were: hidden, the bubble alone says where) */
       else if (dy < 0 && G.x0 > SB_W * 0.25f && G.x0 < SB_W * 0.75f) G.mode = 8; /* up from the middle: nothing (only a swipe down closes the player) */
       else if (dy > 0 && (!player_live() || (G.x0 > SB_W * 0.25f && G.x0 < SB_W * 0.75f))) { { /* down closes it (loading: from anywhere; playing: from the middle, the sides being brightness and sound) */ cDir = 1; G.mode = 10; cMode = 1; cV = 0; G.y0 = y; G.lt = now; pplat_haptic_k(HK_TICK, 0.3f); } } /* from the middle (loading: anywhere), downwards: the player as a card under the finger */
       else { G.mode = G.x0 < SB_W / 2 ? 2 : 3; lvlKind = G.mode; G.v0 = G.mode == 2 ? pplat_brightness(-1) : vBoost > 1.001f ? vBoost : pplat_volume(-1); lvl = G.v0; tween_to(&lvlA, 1, 0.15f, EASE_CSS_EASE); } }
-    if (G.mode == 1) { double d = player_dur(), span = d > 0 ? (d < 600 ? d : 600) : 0; scrubT = (float)(G.scrub0 + dx / SB_W * span); if (scrubT < 0) scrubT = 0; if (d > 0 && scrubT > d) scrubT = (float)d; }
+    if (G.mode == 1) { double d = player_dur(), span = d > 0 ? (d < 600 ? d : 600) : 0; scrubT = G.scrub0 + dx / SB_W * span; if (scrubT < 0) scrubT = 0; if (d > 0 && scrubT > d) scrubT = d; }
     else if (G.mode == 2) { lvl = clampf(G.v0 - dy / (SB_H * 0.6f), 0, 1); lvlDirty = 1; } /* (the meter follows at once; the screen's brightness is set a few times a second: each set lays the window out again) */
     else if (G.mode == 3) { float was = lvl; lvl = clampf(G.v0 - dy / (SB_H * 0.6f), 0, 2); /* past the top: the boost, on the same meter */
       if (lvl <= 1) { if (vBoost > 1) { vBoost = 1; video_set_volume(100, 0); sentVol = 100; } lvlDirty = 1; } else { if (was <= 1) { pplat_volume(1); pplat_haptic_k(HK_CLICK, 1); } vBoost = lvl; video_set_volume((int)(100 * lvl + 0.5f), 0); sentVol = (int)(100 * lvl + 0.5f); } }
@@ -873,7 +925,7 @@ int phone_player_finger(const SDL_Event *e) {
     if (G.mode == 9) { G.mode = 0; float dy = y - G.y0; if (dy < -50) { a_dlyclose(0, 0); dlyDY = 0; tween_set(&dlyA, 0); return 1; } /* swiped up: back to the film */
       if (hypotf(x - G.x0, dy) < 24) phit_at(x, y); return 1; } /* a tap on its buttons, whatever the controls are doing */ /* the hold that showed a stream's details */
     if (G.mode == 6) { if (Z.two) { Z.two = 0; char m[16]; void video_pinch_end(float k, char *out, size_t cap); video_pinch_end(hypotf(Z.x2 - x, Z.y2 - y) / Z.d0, m, sizeof m); pinch_set(m); } G.mode = 0; return 1; }
-    if (G.mode == 4) { seek_here(sp_snap(scrubT)); G.mode = 0; keep(); return 1; } /* (lands on the picture shown, its keyframe: libVLC's fast seek goes straight there) */
+    if (G.mode == 4) { seek_here(seekK.v > 0.05f ? sp_snap(scrubT) : scrubT); G.mode = 0; keep(); return 1; } /* (lands on the picture shown when strip is visible; quick taps land directly where tapped) */
     if (G.mode == 31) { tabV.drag = 0; tabV.vel = now - G.lt > 0.08 ? 0 : G.vel; G.mode = 0; if (moved) return 1; }
     if (G.mode == 30) { G.mode = 0; float dx = x - G.x0, v = (float)(now - G.lt) < 0.08f && now > G.t0 ? dx / (float)(now - G.t0) : 0; if (fabsf(dx) > SB_W * 0.12f || fabsf(v) > 900) { live_zap(dx < 0 ? 1 : -1); pplat_haptic_k(HK_CLICK, 0.7f); } return 1; } /* far or fast enough: right to left the next one */
     if (G.mode == 5) { dragV->drag = 0; dragV->vel = now - G.lt > 0.08 ? 0 : G.vel; G.mode = 0; if (moved) return 1; }
@@ -891,7 +943,7 @@ int phone_player_finger(const SDL_Event *e) {
     static double lastUp; static float lastX; int side = x < SB_W * 0.35f ? -1 : x > SB_W * 0.65f ? 1 : 0;
     { if (live_now()) side = 0; } /* (live: nothing to jump) */
     if (side && can_seek() && now - lastUp < 0.3 && (lastX < SB_W * 0.35f ? -1 : lastX > SB_W * 0.65f ? 1 : 0) == side) {
-      hold_for_seek(); player_seek_dir(side); seekAt = app_now(); jumpDir = side; jumps = jumps && jumpDir == side ? jumps + 1 : 1; jumpAt = app_now(); tween_to(&jumpA, 1, 0.12f, EASE_OUT); lastUp = 0; return 1; }
+      lastSeekFast = seek_cached_at(jump_target(side)); if (!lastSeekFast) hold_for_seek(); player_seek_dir(side); if (lastSeekFast) release_seek_hold(1); seekAt = app_now(); jumpDir = side; jumps = jumps && jumpDir == side ? jumps + 1 : 1; jumpAt = app_now(); tween_to(&jumpA, 1, 0.12f, EASE_OUT); lastUp = 0; return 1; }
     lastUp = now; lastX = x;
     ui_show(!ui_on()); return 1; }
   return 1;
@@ -908,5 +960,15 @@ float phone_player_close_geo(float *tx, float *ty, float *sc, float *r) { *tx = 
 int phone_player_leaving(void) { return cMode >= 3; } /* (let go far enough: on its way out) */
 int phone_player_close_dir(void) { return cDir; }
 int phone_player_closing(void) { extern int player_from_preview(void); return cF > 0.0005f && player_from_preview(); } /* (the player fades to nothing: no page drawn under it) */ /* the page under it shows while it is swiped away */
-void phone_player_reset(void) { { void pplat_fullscreen(int on); pplat_fullscreen(1); } /* sideways from the first frame: the loading screen too, never upright first */ { extern int phPlayerLayout; void phone_relayout(void); phPlayerLayout = 1; phone_relayout(); } /* (opening sideways already: the player's rows at once) */ seekHeld = 0; tween_set(&seekDim, 0); closeShade = 0; cF = cV = cDX = cTX = cTY = cR = 0; cS = 1; cMode = 0; sentVol = -1; /* (a new film: its sound full again, whatever the last close left it at) */ video_drag(0, 0, 1); void pplat_fullscreen(int on); pplat_fullscreen(1); { void video_size_mode(const char *mode); video_size_mode(player_aspect()); } /* sideways as the player opens: its loading too (a trailer is found before it loads) */ locked = 0; panel = 0; tween_set(&panA, 0); ui_show(0); speed = 1; vBoost = 1; video_set_volume(100, 0); memset(&TD, 0, sizeof TD); openAt = app_now(); }
+void phone_player_manual_play_action(void) {
+  playTapAt = app_now();
+  release_seek_hold(0);
+}
+void phone_player_stream_reset(void) {
+  seekHeld = 0; lastSeekFast = 0; tween_set(&seekDim, 0);
+  seekAt = 0; lastSeek = 0; heldT = -1; heldUntil = 0; playTapAt = 0;
+  waitAt = 0; lastT = 0; movedAt = 0; mvFrom = 0; pend = 0; tween_set(&waitA, 0);
+  memset(&vcs, 0, sizeof vcs); vcAt = -9; vcHas = 0; p2pF = 0;
+}
+void phone_player_reset(void) { { void pplat_fullscreen(int on); pplat_fullscreen(1); } /* sideways from the first frame: the loading screen too, never upright first */ { extern int phPlayerLayout; void phone_relayout(void); phPlayerLayout = 1; phone_relayout(); } /* (opening sideways already: the player's rows at once) */ phone_player_stream_reset(); closeShade = 0; cF = cV = cDX = cTX = cTY = cR = 0; cS = 1; cMode = 0; sentVol = -1; /* (a new film: its sound full again, whatever the last close left it at) */ video_drag(0, 0, 1); void pplat_fullscreen(int on); pplat_fullscreen(1); { void video_size_mode(const char *mode); video_size_mode(player_aspect()); } /* sideways as the player opens: its loading too (a trailer is found before it loads) */ locked = 0; panel = 0; tween_set(&panA, 0); ui_show(0); speed = 1; vBoost = 1; video_set_volume(100, 0); memset(&TD, 0, sizeof TD); openAt = app_now(); }
 int phone_player_ui(void) { return !locked && uiA.to > 0.5f; } /* the bar and pills are up: the subtitles step above them */

@@ -259,7 +259,7 @@ int pplat_held(void) { JNIEnv *e = env(); static jmethodID m; if (!m) m = vm("vH
 void pplat_fullscreen(int on) { fullOn = on != 0; JNIEnv *e = env(); jmethodID m = vm("vFull", "(Z)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jboolean)(on != 0)); }
 
 /* downloads: the network now, and where files can go ("kind\tpath\tfree bytes" lines) */
-int pplat_on_wifi(void) { JNIEnv *e = env(); jmethodID m = sm(e, "onWifi", "()Z"); return m ? (*e)->CallStaticBooleanMethod(e, cls(e), m) : 1; }
+int pplat_on_wifi(void) { JNIEnv *e = env(); if (!e) return 1; jmethodID m = sm(e, "onWifi", "()Z"); if (!m) return 1; int r = (*e)->CallStaticBooleanMethod(e, cls(e), m) ? 1 : 0; if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return 1; } return r; }
 void pplat_dl_dirs(char *out, size_t cap) { JNIEnv *e = env(); jmethodID m = sm(e, "dlDirs", "()Ljava/lang/String;"); out[0] = 0; if (m) jstr_copy(e, (*e)->CallStaticObjectMethod(e, cls(e), m), out, cap); }
 int pplat_media_caps(void) { static int c = -1; if (c < 0) { JNIEnv *e = env(); jmethodID m = sm(e, "mediaCaps", "()I"); c = m ? (*e)->CallStaticIntMethod(e, cls(e), m) : 1 | 32 | 128; } return c; } /* (asked once) */
 void pplat_pick_folder(void) { JNIEnv *e = env(); jmethodID m = sm(e, "pickFolder", "()V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m); }

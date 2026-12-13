@@ -518,7 +518,7 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
   pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); }
 void sp_player_tick(MkvSession *m, const char *key, int partial, int live, double pos, double dur, double ahead, int buffering, int paused) {
   if (!(dur > 60) && m) { int nk = mkv_key_count(m); double lt = 0; if (nk >= 4 && mkv_key_time(m, nk - 1, &lt) && lt > 60) dur = lt + 5; } /* (the player not playing yet: the film's length from its last keyframe, so the pictures start as soon as the index is in) */
-  if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4) warm_start(m,
+  if (m && !live && !partial && prev_enabled() && lib_ready() && mkv_key_count(m) < 4 && strncmp(mkv_url(m), "http://127.0.0.1", 16) != 0) warm_start(m,
 #ifdef SB_PHONE
     9
 #else
@@ -575,7 +575,7 @@ int sp_done(void) { Ctx *c = cur ? cur : srcC; if (!c) return 0; pthread_mutex_l
   int d = (c->exhausted && !busy) || (c->capBytes > 0 && c->bytes >= c->capBytes) || c->stop; pthread_mutex_unlock(&c->mu); return d; } /* nothing more will be made in the background (all there is, or its reading limit) */
 int sp_progress(void) { double f = sp_progress_f(); if (f < 0) return -1; int p = (int)f; return f < 100 && p > 99 ? 99 : p; }
 int sp_may_make(void) { lib_ready(); return !apiKnown || api != NULL; } /* (asked as a film opens: a library still loading counts, its index is cheap) */
-void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) return; pthread_mutex_lock(&c->mu); if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
+void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) { if (t < 0) shownK = -1; return; } pthread_mutex_lock(&c->mu); if (t < 0) shownK = -1; if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
 #ifndef SB_PHONE
   if (t >= 0) { /* a TV: the row's places four steps either side unpacked ahead by the decoder (the nearest last, so
        first: the asks are taken newest first), so a slide finds them ready and the drawing never has to */

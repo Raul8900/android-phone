@@ -336,6 +336,9 @@ int main(int argc, char **argv) {
 #endif
   /* data + the services */
   crashrep_stage("network"); char p[1100]; snprintf(p, sizeof p, "%s/cacert.pem", plat_asset_dir()); net_init(p);
+#ifdef SB_PHONE
+  { extern void vcache_init(void); extern int vcache_metered(void); extern int (*sp_metered)(void); vcache_init(); sp_metered = vcache_metered; }
+#endif
 #ifdef SB_WEBOS
   cache_prune_start(40); /* the app partition is small and shared with every app's install */
 #else
@@ -618,6 +621,9 @@ int main(int argc, char **argv) {
   }
   applog_heartbeat(0); /* (the watchdog stops watching: a long exit is no freeze) */
   fprintf(stderr, "[exit] after %d frames\n", frame);
+#ifdef SB_PHONE
+  { extern void vcache_shutdown(void); vcache_shutdown(); }
+#endif
   p2p_shutdown(); /* the engine's threads end and its buffer files go */
   store_flush();
   SDL_GL_DeleteContext(ctx); SDL_DestroyWindow(win); SDL_Quit();

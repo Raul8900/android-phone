@@ -30,6 +30,8 @@ void p2p_player_switching(void); /* another source inside the player: the torren
 int  p2p_moved_recently(void);                  /* the window changed place in the last 30 s (a USB drive went): a stream error then is worth one retry */
 void p2p_pump(void);
 void p2p_connections_changed(void);              /* Settings > Playback > Torrent connections changed: applied at once */
+void p2p_cache_changed(void);                    /* Settings > Playback > Video cache changed: window / pacing updated */
+double p2p_cached_frac(void);                    /* approximate fraction [0..1] of active torrent resident on disk (0 if unknown) */
 void p2p_shutdown(void);                        /* at exit: the engine stops (a few seconds at most) and its window files go */                            /* once per frame */
 void p2p_storage_ctx(void); /* "[ctx] storage": the USB drive and the torrent window, for the reports (on a change) */
 #endif

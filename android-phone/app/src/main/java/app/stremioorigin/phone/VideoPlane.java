@@ -60,7 +60,7 @@ public final class VideoPlane {
         t.setDaemon(true); t.start();
     }
     private static void fresh() { /* (the main thread) a new player on the same screen, the listener and output as the first one */
-        if (vlc == null || view == null) return; retire(); newView(); player = new MediaPlayer(vlc); player.setEventListener(events); dispN = -1; dispAt = 0; vouts = 0;
+        if (vlc == null || view == null) return; retire(); newView(); player = new MediaPlayer(vlc); player.setEventListener(events); dispN = -1; dispAt = 0; vouts = 0; clockT = -1; clockAt = System.nanoTime();
         try { IVLCVout out = player.getVLCVout(); out.setVideoView(view); out.attachViews(layoutL); if (view.getWidth() > 0 && view.getHeight() > 0 && !swDecode) out.setWindowSize(view.getWidth(), view.getHeight()); } catch (Throwable e) { }
     }
     private static void run(Runnable r) { if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else ui.post(r); }
@@ -151,19 +151,26 @@ public final class VideoPlane {
         if (mp != null && (state == 2 || state == 3)) { long t = mp.getTime(); if (t > 0 && t != pos) { pos = t; posAt = System.nanoTime(); } }
         if (mp != null && vw <= 0 && state == 2 && live == 1 && System.nanoTime() - trackAt > 500000000L) { trackAt = System.nanoTime(); try { org.videolan.libvlc.interfaces.IMedia.VideoTrack t = mp.getCurrentVideoTrack(); if (t != null && t.width > 0 && t.height > 0) { vw = t.width; vh = t.height; if (t.sarNum > 0 && t.sarDen > 0 && t.sarNum != t.sarDen) vw = vw * t.sarNum / t.sarDen; } } catch (Throwable e) { } }
         ui.postDelayed(this, 40); } };
-    private static int dispN = -1, freezeFixes; private static long dispPos, fixAt, clockT = -1, clockAt; private static volatile long dispAt; /* dispAt: when a new picture was last shown */
+    private static int dispN = -1, freezeFixes, clockFixes; private static long dispPos, fixAt, clockT = -1, clockAt; private static volatile long dispAt; /* dispAt: when a new picture was last shown */
     private static final Runnable pictureWatch = new Runnable() { public void run() {
         MediaPlayer mp = player; if (mp == null) return;
-        try { boolean fileNow = lastUrl != null && lastUrl.startsWith("file:"); if (state == 2 && live == 1 && (vw > 0 || hasVideo())) { /* (a film with a picture: its size known or not, a missing output is the case to catch) */ /* (playing only: 3 is paused, never "stuck") */ org.videolan.libvlc.interfaces.IMedia m = mp.getMedia(); /* (paused is not watched: its time stands still on purpose) */ if (m != null) { org.videolan.libvlc.interfaces.IMedia.Stats st = m.getStats(); m.release();
+        try { if (state == 2 && live == 1 && (vw > 0 || hasVideo())) { /* (a film with a picture: its size known or not, a missing output is the case to catch) */ /* (playing only: 3 is paused, never "stuck") */ org.videolan.libvlc.interfaces.IMedia m = mp.getMedia(); /* (paused is not watched: its time stands still on purpose) */ if (m != null) { org.videolan.libvlc.interfaces.IMedia.Stats st = m.getStats(); m.release();
               if (st != null) { long t = mp.getTime();
-                boolean local = lastUrl != null && lastUrl.startsWith("file:"); long nowN = System.nanoTime();
-                if (t != clockT) { clockT = t; clockAt = nowN; } else if (local && seekWant < 0 && settleTo < 0 && nowN - clockAt > 2500000000L && nowN - fixAt > 3000000000L) { fixAt = nowN; clockAt = nowN; android.util.Log.i("StremioOrigin", "[video] stuck at " + t + " ms (a file on the phone): opened again there"); reopen(t); } /* the clock itself stuck: opened again at that place */
+                boolean local = lastUrl != null && lastUrl.startsWith("file:"); boolean cached = isLocalCache(lastUrl); long nowN = System.nanoTime();
+                long stuckNs = local ? 2500000000L : 5000000000L;
+                /* For local cache, only recover a stuck clock when libVLC's input buffer is already 100% full (never during an uncached network seek) and cap retries */
+                if (t != clockT) { clockT = t; clockAt = nowN; if (nowN - fixAt > 8000000000L) clockFixes = 0; }
+                else if (t > 0 && clockFixes < 3 && (local || (cached && buffering >= 100f)) && !userPaused && seekWant < 0 && settleTo < 0 && nowN - clockAt > stuckNs && nowN - fixAt > 3000000000L) {
+                  clockFixes++; fixAt = nowN; clockAt = nowN;
+                  android.util.Log.i("StremioOrigin", "[video] stuck at " + t + " ms (" + (local ? "a file on the phone" : "local cache") + ", #" + clockFixes + "): opened again there");
+                  reopen(t);
+                }
                 if (st.displayedPictures != dispN) { dispN = st.displayedPictures; dispPos = t; dispAt = System.nanoTime(); if (System.nanoTime() - fixAt > 8000000000L) freezeFixes = 0; }
                 else if (t - dispPos > 1500) { long now = System.nanoTime(); dispPos = t;
                   if (vouts == 0) { freezeFixes = 0; fixAt = now; recover("no video output"); } /* (nothing to show it on: a nudge would not help) */
                   else if (freezeFixes == 0) { freezeFixes = 1; fixAt = now; android.util.Log.i("StremioOrigin", "[video] picture frozen at " + t + " ms, the clock going on: set going again"); mp.setTime(t, false); }
                   else { freezeFixes = 0; fixAt = now; recover("picture still frozen"); } } } } }
-          else dispN = -1; } catch (Throwable e) { }
+          else { dispN = -1; clockT = -1; clockAt = System.nanoTime(); } } catch (Throwable e) { }
         ui.postDelayed(this, 500);
     } };
     /* a small copy of the picture, for the glass of the player's panels (it shows the film blurred): asked for, then
@@ -193,10 +200,14 @@ public final class VideoPlane {
     public static void liveRejoin() { run(() -> { if (player != null && lastUrl != null) { userPaused = false; open(lastUrl, 0); } }); } /* a live broadcast after a pause: opened again, at the live edge */
     static volatile boolean liveSrc; /* a live broadcast: opened again, it joins it where it is now */
     private static void reopen(long atMs) { if (player == null || lastUrl == null) return; int spu = spuWanted; open(lastUrl, liveSrc ? 0 : atMs); if (spu != -2) { spuWanted = spu; } }
+    private static boolean isLocalCache(String url) { return !liveSrc && url != null && url.startsWith("http://127.0.0.1:") && url.contains("/v/"); }
     private static void open(String url, long startMs) {
-        Media m = new Media(vlc, Uri.parse(url)); m.setHWDecoderEnabled(!swDecode, false); if (url.startsWith("file:")) m.addOption(":file-caching=150");
+        Media m = new Media(vlc, Uri.parse(url)); m.setHWDecoderEnabled(!swDecode, false);
+        if (url.startsWith("file:")) m.addOption(":file-caching=150");
+        else if (isLocalCache(url)) m.addOption(":network-caching=600"); /* vcache loopback: lower read-ahead for fast seeks */
         m.addOption(":http-user-agent=StremioOrigin/0.1 (Android; phone)"); m.addOption(":sub-language=none"); m.addOption(":sub-track=-1");
         m.addOption(":http-reconnect"); if (startMs > 0) m.addOption(":start-time=" + (startMs / 1000.0));
+        state = 1; buffering = 0; clockT = -1; clockAt = System.nanoTime();
         fresh(); if (player == null) { m.release(); return; } player.setMedia(m); m.release(); player.play();
     }
     /* play once the screen is sideways with its surface ready (at most 1.5 s, then at once whatever it is): the output
@@ -208,23 +219,25 @@ public final class VideoPlane {
         try { IVLCVout out = player.getVLCVout(); if (out.areViewsAttached()) out.detachViews(); out.setVideoView(view); out.attachViews(layoutL); if (view.getWidth() > 0 && view.getHeight() > 0) out.setWindowSize(view.getWidth(), view.getHeight()); } catch (Throwable e) { }
         if (!userPaused) player.play(); }
     public static void load(final String url, final String headers, final long startMs) {
-        userPaused = false; evOpenAt = System.nanoTime(); evPic = false; evBufAt = 0; run(() -> { lastUrl = url; retries = 0; stalls = 0;
+        userPaused = false; liveSrc = false; evOpenAt = System.nanoTime(); evPic = false; evBufAt = 0; run(() -> { lastUrl = url; retries = 0; stalls = 0; clockFixes = 0;
             ensure(); if (player == null) return; fresh(); if (player == null) return; /* (the stream before let go off the main thread) */
             Media m = new Media(vlc, Uri.parse(url));
             swDecode = false; placeView(); m.setHWDecoderEnabled(true, false);
             m.addOption(":http-user-agent=StremioOrigin/0.1 (Android; phone)");
             m.addOption(":sub-language=none"); m.addOption(":sub-track=-1"); /* no subtitles of its own choosing: the player shows the ones you picked */
+            m.addOption(":http-reconnect");
             if (url.startsWith("file:")) { m.addOption(":file-caching=150"); } /* a file on the phone: a small read-ahead, seeks resolve at once */
+            else if (isLocalCache(url)) { m.addOption(":network-caching=600"); } /* vcache loopback: fast seeks with enough skew headroom */
             if (startMs > 0) m.addOption(":start-time=" + (startMs / 1000.0));
             player.setMedia(m); m.release();
-            error = ""; live = 0; vw = vh = 0; sarN = sarD = 1; pinchK = -1; pos = startMs; dur = 0; posAt = 0; buffering = 0; state = 1; spuWanted = -2; recoveries = 0; vouts = 0;
+            error = ""; live = 0; vw = vh = 0; sarN = sarD = 1; pinchK = -1; pos = startMs; dur = 0; posAt = 0; buffering = 0; state = 1; spuWanted = -2; recoveries = 0; vouts = 0; clockT = -1; clockAt = System.nanoTime();
             if (wantFull) full(true); /* (only the player turns the phone: a preview in its box plays as the phone is held) */
             playWhenTurned(System.nanoTime()); /* (the film starts once the phone is sideways and its surface is there: started in the middle of the turn, its output failed on the surface being replaced and the picture stayed black) */
         });
     }
-    public static void unload() { run(() -> { lastUrl = null; /* (let go: nothing may open it again, not a recovery posted by the release thread, a retry or the surface coming back; it played on, unseen and heard) */ retire(); if (vlc != null && view != null) fresh(); /* (stopped off the main thread; a fresh one waiting) */ live = 0; state = 0; MainActivity.vPipUpdate(); if (view != null) { view.animate().cancel(); view.setTranslationX(0); view.setTranslationY(0); view.setScaleX(1); view.setScaleY(1); } boxed = false; state = 0; live = 0; error = ""; }); } /* (the player turns the screen back when it closes) */
+    public static void unload() { liveSrc = false; run(() -> { lastUrl = null; /* (let go: nothing may open it again, not a recovery posted by the release thread, a retry or the surface coming back; it played on, unseen and heard) */ retire(); if (vlc != null && view != null) fresh(); /* (stopped off the main thread; a fresh one waiting) */ live = 0; state = 0; MainActivity.vPipUpdate(); if (view != null) { view.animate().cancel(); view.setTranslationX(0); view.setTranslationY(0); view.setScaleX(1); view.setScaleY(1); } boxed = false; state = 0; live = 0; error = ""; }); } /* (the player turns the screen back when it closes) */
     private static volatile boolean userPaused; /* paused by hand: the stall watch leaves it alone */
-    public static void play() { userPaused = false; posAt = System.nanoTime(); run(() -> { if (player != null) player.play(); }); }
+    public static void play() { userPaused = false; posAt = System.nanoTime(); run(() -> { clockT = -1; clockAt = System.nanoTime(); if (player != null) player.play(); }); }
     public static void pause() { userPaused = true; { StackTraceElement[] st = new Throwable().getStackTrace(); android.util.Log.i("StremioOrigin", "[video] pause, from " + (st.length > 1 ? st[1].getMethodName() : "?") + (st.length > 2 ? " < " + st[2].getMethodName() : "")); } run(() -> { if (player != null) player.pause(); }); }
     /* a file on the phone: a precise seek (its picture with it); several in a quick run (taps, jumps) go as one, to the
        last place asked, so the decoder never works through a backlog of them and hangs */
@@ -233,8 +246,10 @@ public final class VideoPlane {
     private static final Runnable seekGo = () -> { long t = seekWant; seekWant = -1; if (player == null || t < 0) return; long now = System.nanoTime(); dispN = -1;
         if (now - preciseAt < 400000000L) { player.setTime(t, true); settleTo = t; ui.removeCallbacks(seekSettle); ui.postDelayed(seekSettle, 450); } /* precise seeks spaced out: in a storm of them, quick ones, then the exact one */
         else { player.setTime(t, false); preciseAt = now; } };
-    public static void seek(final long ms) { run(() -> { if (player == null) return; boolean local = lastUrl != null && lastUrl.startsWith("file:"); pos = ms; posAt = System.nanoTime(); dispN = -1;
-        if (local) { ui.removeCallbacks(seekGo); ui.removeCallbacks(seekSettle); seekWant = -1; settleTo = -1; player.setTime(ms, true); preciseAt = System.nanoTime(); } else player.setTime(ms); }); } /* (a file on the phone: at once, to the nearest key picture: the picture there straight away) */
+    public static void seek(final long ms) { run(() -> { if (player == null) return; boolean isFile = lastUrl != null && lastUrl.startsWith("file:"); boolean isVc = isLocalCache(lastUrl); long prev = pos; pos = ms; posAt = System.nanoTime(); dispN = -1; clockT = -1; clockAt = System.nanoTime();
+        if (isFile) { ui.removeCallbacks(seekGo); ui.removeCallbacks(seekSettle); seekWant = -1; settleTo = -1; player.setTime(ms, true); preciseAt = System.nanoTime(); }
+        else if (isVc) { ui.removeCallbacks(seekGo); ui.removeCallbacks(seekSettle); seekWant = -1; settleTo = -1; boolean fastKey = Math.abs(ms - prev) >= 12000; player.setTime(ms, fastKey); preciseAt = System.nanoTime(); }
+        else player.setTime(ms); }); } /* (vcache: fast keyframe seek on big scrubs/jumps, precise seek on short <=10s steps so long GOPs never step backwards) */
     public static void volume(final float v) { run(() -> { if (player != null) player.setVolume(Math.round(v * 100)); }); }
     public static void rate(final float r) { run(() -> { if (player != null) player.setRate(r); }); }
     /* the picture's size: libVLC always fits the whole picture in the screen; "fill" and "zoom" grow the view itself
