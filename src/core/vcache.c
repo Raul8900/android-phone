@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+_Static_assert(sizeof(off_t) == 8, "vcache requires 64-bit off_t for >2 GB media");
 #ifdef __linux__
 #if defined(__has_include)
 #if __has_include(<linux/falloc.h>)
@@ -50,36 +51,47 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-#define VC_MAX_RG       256
-#define VC_MAX_PARTS    32
-#define VC_MAX_CLIENTS  32
-#define VC_PROBE_POOL   4
-#define VC_MB           (1024LL * 1024LL)
-#define VC_PUB_WAIT_B   (64LL * 1024LL)     /* publish cadence when playback is waiting */
-#define VC_PUB_BG_B     (512LL * 1024LL)    /* publish cadence during pure background fill */
-#define VC_IO_BUF       (128 * 1024)        /* loopback send / pread chunk size */
-#define VC_PROBE_MAX_B  (64LL * VC_MB)      /* bounded metadata reads (Cues/moov/fonts/multipart) ceiling */
-#define VC_CHASE_B      (2LL * VC_MB)       /* wait instead of pivoting if producer is within 2 MB */
-#define VC_SLICE_B      (64LL * VC_MB)      /* sliding-window stretch size when size > budget */
-#define VC_MOBILE_LOW   (6LL * VC_MB)       /* mobile-data resume threshold ahead of playPos */
-#define VC_MOBILE_STEP  (8LL * VC_MB)       /* mobile-data bounded fetch size (keeps TCP alive) */
-#define VC_MOBILE_MAX   (14LL * VC_MB)      /* mobile-data read-ahead ceiling */
-#define VC_KEEP_END     (4LL * VC_MB)       /* keep first/last 4 MB (header + Cues / moov) */
-#define VC_EVICT_STEP   (64LL * VC_MB)      /* hole-punch batch size */
-#define VC_HIT_MIN_B    (2LL * VC_MB)       /* contiguous bytes needed for vcache_has_frac() */
-#define VC_RESERVE_MB   1536LL              /* always keep >= 1.5 GB free on phone storage */
-#define VC_MP_MERGE_GAP (16LL * 1024LL)     /* coalesce nearby/overlapping multipart ranges */
+#define VC_MAX_RG        256
+#define VC_MAX_PARTS     32
+#define VC_MAX_CLIENTS   64
+#define VC_PROBE_POOL    4
+#define VC_MAX_UP_PROBES 2                   /* max concurrent background upstream probe passthroughs */
+#define VC_MAX_PROD_ERR  6                   /* consecutive transient upstream errors before stopping waiters */
+#define VC_MAX_FILE_SIZE (1LL << 50)         /* 1 PB sanity cap: eliminates LLONG_MAX arithmetic UB */
+#define VC_MB            (1024LL * 1024LL)
+#define VC_PUB_WAIT_B    (16LL * 1024LL)     /* publish cadence when playback is waiting */
+#define VC_PUB_FIRST_B   (32LL * 1024LL)     /* publish first 32 KB of every stretch promptly */
+#define VC_PUB_BG_B      (512LL * 1024LL)    /* publish cadence during pure background fill */
+#define VC_WBUF_B        (128 * 1024)        /* userspace pwrite batch buffer (8x fewer syscalls with mbedTLS) */
+#define VC_IO_BUF        (128 * 1024)        /* loopback send / pread chunk size */
+#define VC_PROBE_MAX_B   (64LL * VC_MB)      /* bounded metadata reads (Cues/moov/fonts/multipart) ceiling */
+#define VC_CHASE_B       (2LL * VC_MB)       /* max wait-instead-of-pivot distance ahead of prodPos */
+#define VC_SLICE_B       (64LL * VC_MB)      /* sliding-window stretch size when size > budget */
+#define VC_MOBILE_LOW    (12LL * VC_MB)      /* mobile-data resume threshold ahead of playPos */
+#define VC_MOBILE_STEP   (16LL * VC_MB)      /* mobile-data bounded fetch size (keeps TCP alive) */
+#define VC_MOBILE_MAX    (28LL * VC_MB)      /* mobile-data read-ahead ceiling */
+#define VC_KEEP_END      (4LL * VC_MB)       /* keep first/last 4 MB (header + Cues / moov) */
+#define VC_EVICT_STEP    (64LL * VC_MB)      /* target bytes reclaimed per eviction pass */
+#define VC_PUNCH_CHUNK   (8LL * VC_MB)       /* lock-free fallocate(PUNCH_HOLE) chunk size */
+#define VC_HIT_MIN_B     (2LL * VC_MB)       /* contiguous bytes needed for vcache_has_frac() */
+#define VC_RESERVE_MB    1536LL              /* always keep >= 1.5 GB free on phone storage */
+#define VC_MP_MERGE_GAP  0LL                 /* coalesce overlapping/contiguous ranges only (zero bridge bloat) */
 
-/* ---- main-thread snapshotted settings & Wi-Fi state (zero store_* or JNI on worker threads) ---- */
+/* ---- main-thread & push-updated settings / network / lifecycle state (zero store_* or JNI on workers) ---- */
 static int gMode = 1;            /* 0 off, 1 smart (2 GB), 2 large (4 GB), 3 full film */
 static int gMobileAllow = 0;     /* videoCacheMobile */
-static int gOnWifi = 1;          /* pplat_on_wifi() snapshot */
+static int gOnWifi = 1;          /* Wi-Fi / ethernet / unmetered snapshot */
+static int gOnline = 1;          /* network online snapshot (brief offline roams do not look cellular) */
+static int gNetPushed = 0;       /* 1 once Android ConnectivityManager pushed state directly */
+static int gBgPaused = 0;        /* 1 while app is stopped in non-PiP background */
 static int gStateInit = 0;       /* 1 once main thread snapshotted store values */
+static int gCanPunchCache = -1;  /* cached probe_punch() result (-1 unknown, 0 no, 1 yes) */
 #ifdef SB_PHONE
 static double gWifiAt = -9.0;    /* main-thread only timestamp */
 #endif
 #ifdef VCACHE_TEST
 static long long gTestReserveMb = -1;
+static long long gTestBudgetMb = -1;
 extern int vc_test_on_wifi(void);
 #endif
 
@@ -130,14 +142,16 @@ static void vc_refresh_main_state(int forceWifi) {
 #ifdef SB_PHONE
   extern int pplat_on_wifi(void);
   double now = mono_s();
-  if (forceWifi || now - gWifiAt >= 2.0 || now < gWifiAt) {
+  int pushed = __atomic_load_n(&gNetPushed, __ATOMIC_ACQUIRE);
+  if ((!pushed || forceWifi) && (forceWifi || now - gWifiAt >= 2.0 || now < gWifiAt)) {
     gWifiAt = now;
     int w = pplat_on_wifi() ? 1 : 0;
     __atomic_store_n(&gOnWifi, w, __ATOMIC_RELEASE);
   }
 #elif defined(VCACHE_TEST)
   (void)forceWifi;
-  __atomic_store_n(&gOnWifi, vc_test_on_wifi() ? 1 : 0, __ATOMIC_RELEASE);
+  if (!__atomic_load_n(&gNetPushed, __ATOMIC_ACQUIRE))
+    __atomic_store_n(&gOnWifi, vc_test_on_wifi() ? 1 : 0, __ATOMIC_RELEASE);
 #else
   (void)forceWifi;
   __atomic_store_n(&gOnWifi, 1, __ATOMIC_RELEASE);
@@ -150,14 +164,15 @@ int vcache_mode(void) {
 
 int vcache_on_wifi(void) {
 #ifdef VCACHE_TEST
-  return vc_test_on_wifi() ? 1 : 0;
-#else
-  return __atomic_load_n(&gOnWifi, __ATOMIC_ACQUIRE);
+  if (!__atomic_load_n(&gNetPushed, __ATOMIC_ACQUIRE))
+    return vc_test_on_wifi() ? 1 : 0;
 #endif
+  return __atomic_load_n(&gOnWifi, __ATOMIC_ACQUIRE);
 }
 
 int vcache_metered(void) {
-  return !vcache_on_wifi() && !__atomic_load_n(&gMobileAllow, __ATOMIC_ACQUIRE);
+  /* If cache is off, still treat cellular as metered so hidden videoCacheMobile never leaks */
+  return !vcache_on_wifi() && (vcache_mode() <= 0 || !__atomic_load_n(&gMobileAllow, __ATOMIC_ACQUIRE));
 }
 
 void vcache_tick(void) {
@@ -167,7 +182,9 @@ void vcache_tick(void) {
 static long long free_mb_at(const char *dir) {
   struct statvfs v;
   if (statvfs(dir, &v) != 0) return -1;
-  return (long long)((unsigned long long)v.f_bavail * v.f_frsize / (unsigned long long)VC_MB);
+  unsigned long long bs = v.f_frsize ? (unsigned long long)v.f_frsize : (unsigned long long)v.f_bsize;
+  if (!bs) return -1;
+  return (long long)((unsigned long long)v.f_bavail * bs / (unsigned long long)VC_MB);
 }
 
 static void cache_dir(char *out, size_t cap) {
@@ -182,56 +199,64 @@ static void ensure_cache_dir(char *out, size_t cap) {
   mkdir(out, 0755);
 }
 
-static int probe_punch(int fd) {
-#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
-  long long al = vc_align_bytes();
-  unsigned char z[4096];
-  memset(z, 0x5a, sizeof z);
-  long long total = al * 2;
-  if (total > 262144LL) total = 262144LL;
-  for (long long off = 0; off < total; off += (long long)sizeof z) {
-    size_t chunk = (size_t)((total - off < (long long)sizeof z) ? (total - off) : (long long)sizeof z);
-    if (pwrite(fd, z, chunk, (off_t)off) != (ssize_t)chunk) return 0;
+static int pwrite_all_fd(int fd, const unsigned char *p, size_t n, long long off) {
+  while (n > 0) {
+    ssize_t k = pwrite(fd, p, n, (off_t)off);
+    if (k <= 0) {
+      if (k < 0 && errno == EINTR) continue;
+      return 0;
+    }
+    p += k; n -= (size_t)k; off += k;
   }
-  int ok = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)al, (off_t)al) == 0;
-  (void)ftruncate(fd, 0);
-  return ok;
-#elif defined(__APPLE__) && defined(F_PUNCHHOLE)
-  long long al = vc_align_bytes();
-  unsigned char z[4096];
-  memset(z, 0x5a, sizeof z);
-  long long total = al * 2;
-  if (total > 262144LL) total = 262144LL;
-  for (long long off = 0; off < total; off += (long long)sizeof z) {
-    size_t chunk = (size_t)((total - off < (long long)sizeof z) ? (total - off) : (long long)sizeof z);
-    if (pwrite(fd, z, chunk, (off_t)off) != (ssize_t)chunk) return 0;
-  }
-  struct fpunchhole h;
-  memset(&h, 0, sizeof h);
-  h.fp_offset = (off_t)al;
-  h.fp_length = (off_t)al;
-  int ok = fcntl(fd, F_PUNCHHOLE, &h) == 0;
-  (void)ftruncate(fd, 0);
-  return ok;
-#else
-  (void)fd;
-  return 0;
-#endif
+  return 1;
 }
 
 static int punch_hole(int fd, long long off, long long len) {
+  if (len <= 0) return 1;
 #if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
-  return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) == 0;
+  for (;;) {
+    if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) == 0) return 1;
+    if (errno == EINTR) continue;
+    return 0;
+  }
 #elif defined(__APPLE__) && defined(F_PUNCHHOLE)
   struct fpunchhole h;
   memset(&h, 0, sizeof h);
   h.fp_offset = (off_t)off;
   h.fp_length = (off_t)len;
-  return fcntl(fd, F_PUNCHHOLE, &h) == 0;
+  for (;;) {
+    if (fcntl(fd, F_PUNCHHOLE, &h) == 0) return 1;
+    if (errno == EINTR) continue;
+    return 0;
+  }
 #else
   (void)fd; (void)off; (void)len;
   return 0;
 #endif
+}
+
+static int probe_punch(int fd) {
+  int cached = __atomic_load_n(&gCanPunchCache, __ATOMIC_ACQUIRE);
+  if (cached >= 0) return cached;
+  int ok = 0;
+#if (defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)) || (defined(__APPLE__) && defined(F_PUNCHHOLE))
+  long long al = vc_align_bytes();
+  unsigned char z[4096];
+  memset(z, 0x5a, sizeof z);
+  long long total = al * 2;
+  if (total > 262144LL) total = 262144LL;
+  int wrote = 1;
+  for (long long off = 0; off < total; off += (long long)sizeof z) {
+    size_t chunk = (size_t)((total - off < (long long)sizeof z) ? (total - off) : (long long)sizeof z);
+    if (!pwrite_all_fd(fd, z, chunk, off)) { wrote = 0; break; }
+  }
+  if (wrote) ok = punch_hole(fd, al, al);
+  while (ftruncate(fd, 0) != 0 && errno == EINTR) {}
+#else
+  (void)fd;
+#endif
+  __atomic_store_n(&gCanPunchCache, ok ? 1 : 0, __ATOMIC_RELEASE);
+  return ok;
 }
 
 typedef struct { long long a, b; } VcRg;
@@ -244,7 +269,7 @@ typedef struct VcSess {
      Single-writer invariant: ONLY stream_worker writes to s->fd or mutates s->rg[]. */
   pthread_mutex_t  mu;
   pthread_cond_t   cv;
-  pthread_rwlock_t ioLock;     /* rdlock: pread/pwrite; wrlock: hole-punch eviction + rg_cut */
+  pthread_rwlock_t ioLock;     /* rdlock: pread/pwrite; wrlock: microsecond drain barrier before lock-free punch_hole */
   pthread_mutex_t  probeMu;    /* protects probePool[] only */
 
   int          refs;
@@ -262,6 +287,7 @@ typedef struct VcSess {
   int          initFail;
   int          initHttpStatus;
   int          rangeOk;        /* -1 unknown, 0 linear-only, 1 supports Range */
+  int          multiOk;        /* -1 unknown, 0 upstream rejects/times out multipart, 1 confirmed */
   long long    size;           /* exact file size once known (frozen once initDone == 1) */
 
   /* Cache metadata (protected by mu; mutated ONLY by stream_worker) */
@@ -271,16 +297,29 @@ typedef struct VcSess {
   int          nrg;
   int          complete;
 
+  /* Active main playback leader tracking (protected by mu) */
+  unsigned     activeCids[VC_MAX_CLIENTS];
+  int          nActiveCids;
+  unsigned     leadCid;        /* max(activeCids): sole connection driving playPos / wantPos / seekGen */
+
   /* Single-producer coordination */
-  long long    playPos;        /* latest main playback cursor */
-  long long    wantPos;        /* urgent uncached cursor requested by playback (-1 = none) */
-  unsigned     wantOwner;      /* clientSeq of newest main playback stream owning wantPos */
+  long long    playPos;        /* latest lead playback cursor */
+  long long    wantPos;        /* urgent uncached cursor requested by lead playback (-1 = none) */
+  unsigned     wantOwner;      /* clientSeq of lead connection owning wantPos */
   unsigned     clientSeq;      /* monotonic counter for main playback connections */
   long long    prodPos;        /* current write cursor of stream_worker (-1 = idle) */
+  long long    prodEnd;        /* planned end of current stream_worker stretch */
+  unsigned     prodGen;        /* seekGen captured when stream_worker started current stretch */
   int          prodActive;
-  int          prodErr;        /* consecutive upstream failures (>= 4 stops main waiters) */
-  int          waiters;        /* number of main readers waiting on cv (atomic + under mu) */
-  unsigned     seekGen;        /* bumped when playback/settings demand a producer pivot */
+  int          prodErr;        /* consecutive transient upstream failures */
+  int          permDead;       /* 1 on permanent 401/403/404/410 or non-Range disconnect */
+  double       backoffUntil;   /* monotonic deadline of transient producer backoff */
+  double       retryAfterUntil;/* monotonic deadline of server-mandated Retry-After (honored across seeks) */
+  int          waiters;        /* number of readers waiting on cv (atomic) */
+  int          upProbes;       /* active upstream probe fetches (protected by mu) */
+  unsigned     seekGen;        /* bumped whenever playback/settings/network demand a producer pivot */
+  unsigned     evictResetGen;  /* bumped by settings change to clear eviction backoff */
+  int          netFresh;       /* 1 after network change/stall -> force fresh TCP/TLS on next pipe_run */
   int          pausedMobile;
   int          pausedDisk;
   double       rateBps;
@@ -327,7 +366,6 @@ static void rg_add(VcSess *s, long long a, long long b) {
   }
   if (!put) out[n++] = (VcRg){ a, b };
   while (n > VC_MAX_RG) {
-    /* keep head, tail, and largest stretches by dropping the smallest interior interval */
     int drop = 1;
     long long best = out[1].b - out[1].a;
     for (int i = 2; i < n - 1; i++) {
@@ -416,9 +454,20 @@ static int rg_next_gap_ex(const VcSess *s, long long from, int wrap, long long *
   return 0;
 }
 
+/* Sliding-window forward horizon ahead of playPos (caller holds s->mu). */
+static long long calc_horizon(const VcSess *s, long long anchorPos) {
+  long long span = (s->budget * 3) / 4;
+  if (span < 32 * VC_MB && s->budget > span) span = s->budget < 32 * VC_MB ? s->budget : 32 * VC_MB;
+  long long h = anchorPos + span;
+  if (s->size > 0 && h > s->size) h = s->size;
+  return h;
+}
+
 /* Pick an align-aligned slice [outA, outB) of at least minBytes to evict (preserving first/last VC_KEEP_END).
-   First searches behind anchorPos - guard; if none found and allowAhead != 0, evicts from the farthest
-   cached interval beyond anchorPos + guardHi (so backward seeks reclaim dead far-ahead ranges cleanly).
+   - First searches behind anchorPos - guard.
+   - If none found and allowAhead == 1 (background fill): ONLY evicts dead far-ahead slices BEYOND the active
+     forward horizon (e.g. left over after a backward seek), eliminating forward-eviction thrash!
+   - If allowAhead == 2 (urgent seek or user budget trim): may evict down to anchorPos + guard.
    Caller holds s->mu. */
 static int pick_evict_slice_ex(const VcSess *s, long long anchorPos, long long wantBytes,
                                long long minBytes, int allowAhead, long long *outA, long long *outB) {
@@ -439,6 +488,7 @@ static int pick_evict_slice_ex(const VcSess *s, long long anchorPos, long long w
     for (int i = 0; i < s->nrg; i++) {
       long long a = s->rg[i].a < safeLo ? safeLo : s->rg[i].a;
       long long b = s->rg[i].b > safeHi ? safeHi : s->rg[i].b;
+      if (a > VC_MAX_FILE_SIZE - al) continue;
       a = (a + al - 1) & ~(al - 1);
       b = b & ~(al - 1);
       if (b - a < minBytes) continue;
@@ -448,21 +498,21 @@ static int pick_evict_slice_ex(const VcSess *s, long long anchorPos, long long w
   }
   if (!allowAhead) return 0;
 
-  /* Evict from farthest ahead interval (e.g. after backward seek when dead data sits far ahead) */
   long long guardHi = anchorPos + guard;
-  if (s->budget > 0) {
-    long long fwdKeep = s->budget / 2;
-    if (fwdKeep > 256 * VC_MB) fwdKeep = 256 * VC_MB;
-    if (allowAhead == 1 && fwdKeep > guard) guardHi = anchorPos + fwdKeep;
+  if (allowAhead == 1 && s->budget > 0) {
+    long long hz = calc_horizon(s, anchorPos);
+    if (hz > guardHi) guardHi = hz; /* never punch inside the active forward horizon we are filling */
   }
   for (int i = s->nrg - 1; i >= 0; i--) {
     long long a = s->rg[i].a < guardHi ? guardHi : s->rg[i].a;
     long long b = s->rg[i].b > tailLo ? tailLo : s->rg[i].b;
+    if (a > VC_MAX_FILE_SIZE - al) continue;
     a = (a + al - 1) & ~(al - 1);
     b = b & ~(al - 1);
     if (b - a < minBytes) continue;
     if (b - a > wantBytes) {
-      long long na = ((b - wantBytes) + al - 1) & ~(al - 1); /* round UP: never dip below guardHi or rg[i].a */
+      long long cand = b - wantBytes;
+      long long na = cand <= VC_MAX_FILE_SIZE - al ? ((cand + al - 1) & ~(al - 1)) : a;
       if (na > a) a = na;
     }
     if (b - a >= minBytes) { *outA = a; *outB = b; return 1; }
@@ -470,32 +520,93 @@ static int pick_evict_slice_ex(const VcSess *s, long long anchorPos, long long w
   return 0;
 }
 
-/* Atomic hole-punch eviction under strict lock order ioLock(wr) -> mu.
-   Guarantees: (1) no concurrent pread reads a punched hole, (2) rg_cut runs ONLY if punch_hole succeeds.
+/* Lock-free hole-punch eviction via microsecond quiescent-state drain barrier.
+   1. Under mu ONLY: pick [ea, eb) and immediately rg_cut(s, ea, eb) so NO future reader can select [ea, eb).
+   2. Acquire & immediately release ioLock(wr): guarantees all in-flight pread()s on [ea, eb) have finished.
+   3. With ZERO locks held: punch [ea, eb) in 8 MB chunks (with EINTR retry).
+   Race-free because stream_worker is the sole writer to s->fd and sole caller of evict_unlocked.
    Caller must NOT hold s->mu, s->ioLock, or gMu. Returns bytes freed. */
 static long long evict_unlocked(VcSess *s, long long anchorPos, long long wantBytes,
                                 long long minBytes, int allowAhead) {
   long long ea = 0, eb = 0;
   int found = 0, fd = -1;
 
-  pthread_rwlock_wrlock(&s->ioLock);
   pthread_mutex_lock(&s->mu);
   found = pick_evict_slice_ex(s, anchorPos, wantBytes, minBytes, allowAhead, &ea, &eb);
   fd = s->fd;
+  if (found && fd >= 0) rg_cut(s, ea, eb);
   pthread_mutex_unlock(&s->mu);
 
-  int ok = 0;
-  if (found && fd >= 0) ok = punch_hole(fd, ea, eb - ea);
+  if (!found || fd < 0) return 0;
 
-  pthread_mutex_lock(&s->mu);
-  if (found) {
-    if (ok) rg_cut(s, ea, eb);
-    else s->canPunch = 0;
-  }
-  pthread_mutex_unlock(&s->mu);
+  /* Microsecond barrier: drains any in-flight read_cached_chunk() holding ioLock(rd) */
+  pthread_rwlock_wrlock(&s->ioLock);
   pthread_rwlock_unlock(&s->ioLock);
 
-  return (found && ok) ? (eb - ea) : 0;
+  long long freed = 0;
+  int ok = 1;
+  for (long long off = ea; off < eb; off += VC_PUNCH_CHUNK) {
+    long long len = eb - off;
+    if (len > VC_PUNCH_CHUNK) len = VC_PUNCH_CHUNK;
+    if (!punch_hole(fd, off, len)) { ok = 0; break; }
+    freed += len;
+  }
+
+  if (!ok) {
+    pthread_mutex_lock(&s->mu);
+    s->canPunch = 0;
+    pthread_mutex_unlock(&s->mu);
+  }
+  return freed;
+}
+
+/* Multi-slice reclaim loop for low-disk reserve recovery (avoids tripping pausedDisk on one tiny sliver). */
+static long long evict_for_space(VcSess *s, long long anchorPos, long long targetBytes, int allowAhead) {
+  long long total = 0;
+  long long al = vc_align_bytes();
+  for (int i = 0; i < 6 && total < targetBytes; i++) {
+    long long want = targetBytes - total;
+    if (want < VC_EVICT_STEP) want = VC_EVICT_STEP;
+    long long f = evict_unlocked(s, anchorPos, want, al, allowAhead);
+    if (f <= 0) break;
+    total += f;
+  }
+  return total;
+}
+
+/* After low-disk reserve recovery, lower s->budget to match current free headroom so fitsWhole flips to
+   sliding-window mode instead of wrapping around and re-downloading the holes we just punched. */
+static void clamp_budget_after_low_disk(VcSess *s, const char *dir) {
+  long long fr = free_mb_at(dir);
+  long long res = vc_reserve_mb();
+  if (fr < 0) return;
+  long long headBytes = fr > res ? (fr - res) * VC_MB : 0;
+  pthread_mutex_lock(&s->mu);
+  long long safeBud = s->cachedBytes + headBytes;
+  if (safeBud < 16 * VC_MB) safeBud = 16 * VC_MB;
+  if (safeBud < s->budget) s->budget = safeBud;
+  pthread_mutex_unlock(&s->mu);
+}
+
+/* ---- active main-client leader tracking (caller holds s->mu) ---- */
+static void lead_add(VcSess *s, unsigned cid) {
+  if (s->nActiveCids < VC_MAX_CLIENTS) s->activeCids[s->nActiveCids++] = cid;
+  if (cid > s->leadCid) s->leadCid = cid;
+}
+
+static void lead_remove(VcSess *s, unsigned cid) {
+  for (int i = 0; i < s->nActiveCids; i++) {
+    if (s->activeCids[i] == cid) {
+      s->activeCids[i] = s->activeCids[--s->nActiveCids];
+      break;
+    }
+  }
+  unsigned mx = 0;
+  for (int i = 0; i < s->nActiveCids; i++) {
+    if (s->activeCids[i] > mx) mx = s->activeCids[i];
+  }
+  s->leadCid = mx;
+  if (s->wantOwner == cid) s->wantPos = -1;
 }
 
 /* ---- session lifecycle & probe pool ---- */
@@ -569,9 +680,9 @@ static int sock_closed(int fd) {
   return 0;
 }
 
-/* Sends all n bytes on a socket with SO_SNDTIMEO (2 s).
+/* Sends all n bytes on a socket with SO_SNDTIMEO (250 ms).
    - While stopFlag is 0: retries EAGAIN (paused player stays connected) up to maxWaitSec (0 = indefinite while open).
-   - As soon as *stopFlag becomes 1 (vcache_close) or peer closes: returns 0 promptly. */
+   - As soon as *stopFlag becomes 1 (vcache_close) or peer closes: returns 0 within <= 250 ms. */
 static int send_all_ex(int fd, const void *p, size_t n, const int *stopFlag, int maxWaitSec) {
   const char *c = p;
   double stallT0 = 0;
@@ -604,16 +715,7 @@ static int send_all(int fd, const void *p, size_t n) {
 
 static int pwrite_locked(VcSess *s, const unsigned char *p, size_t n, long long off) {
   pthread_rwlock_rdlock(&s->ioLock);
-  int ok = 1;
-  while (n > 0) {
-    ssize_t k = pwrite(s->fd, p, n, (off_t)off);
-    if (k <= 0) {
-      if (k < 0 && errno == EINTR) continue;
-      ok = 0;
-      break;
-    }
-    p += k; n -= (size_t)k; off += k;
-  }
+  int ok = pwrite_all_fd(s->fd, p, n, off);
   pthread_rwlock_unlock(&s->ioLock);
   return ok;
 }
@@ -709,6 +811,7 @@ static void cond_init_mono(pthread_cond_t *cv) {
 }
 
 static void cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
+  if (ms <= 0) return;
   struct timespec ts;
 #if defined(__linux__) || defined(__ANDROID__)
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -721,27 +824,103 @@ static void cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int ms) {
   pthread_cond_timedwait(cv, mu, &ts);
 }
 
+/* ---- upstream probe concurrency & playhead-priority gate ---- */
+static int probe_gate_enter(VcSess *s, int sock, long long pos, long long spanLen, int isMeta) {
+  double deadline = mono_s() + 2.0;
+  pthread_mutex_lock(&s->mu);
+  for (;;) {
+    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || sock_closed(sock)) {
+      pthread_mutex_unlock(&s->mu);
+      return 0;
+    }
+    double now = mono_s();
+    int starving = __atomic_load_n(&s->waiters, __ATOMIC_RELAXED) > 0 || s->prodErr > 0
+                || s->backoffUntil > now || s->retryAfterUntil > now;
+    if (!isMeta && starving) {
+      pthread_mutex_unlock(&s->mu);
+      return 0; /* yield immediately to starving foreground playback */
+    }
+    long long ahead = 0;
+    if (s->complete) ahead = s->size;
+    else {
+      long long av = rg_avail_at(s, s->playPos);
+      if (av > s->playPos) ahead = av - s->playPos;
+    }
+    int maxUp = isMeta ? (VC_MAX_UP_PROBES + 2)
+              : (s->complete || ahead >= 8 * VC_MB) ? VC_MAX_UP_PROBES : 1;
+    if (s->upProbes < maxUp) {
+      s->upProbes++;
+      pthread_mutex_unlock(&s->mu);
+      (void)pos; (void)spanLen;
+      return 1;
+    }
+    double rem = deadline - now;
+    if (rem <= 0) {
+      pthread_mutex_unlock(&s->mu);
+      return 0;
+    }
+    int wms = (int)(rem * 1000.0);
+    if (wms > 50) wms = 50;
+    if (wms < 5) wms = 5;
+    cond_wait_ms(&s->cv, &s->mu, wms);
+  }
+}
+
+static void probe_gate_leave(VcSess *s) {
+  pthread_mutex_lock(&s->mu);
+  if (s->upProbes > 0) s->upProbes--;
+  pthread_cond_broadcast(&s->cv);
+  pthread_mutex_unlock(&s->mu);
+}
+
 /* ---- single-producer stream worker (ONLY writer to s->fd and s->rg[]) ---- */
 typedef struct {
-  VcSess   *s;
-  long long reqFrom, reqTo;
-  long long curPos, flushMark;
-  long long maxBytes;          /* >= 0: hard byte cap for this stretch; < 0: unlimited */
-  long long writtenInStretch;
-  unsigned  mySeekGen;
-  int       mobileBounded;
-  int       mobilePaused;      /* 1 if intentionally stopped by mobile-data gating */
-  int       diskErr;           /* 1 if pwrite failed (ENOSPC/EIO) */
-  int       hopStatus, hopAcceptRanges, hopHasCR;
-  long long hopLen, hopTotal, hopStart, hopEnd;
-  char      hopCtype[128];
-  int       ready, failed;
-  double    rateT0;
-  long long rateBytes;
-  long long diskChkBytes;
+  VcSess        *s;
+  long long      reqFrom, reqTo;
+  long long      curPos, flushMark;
+  long long      maxBytes;          /* >= 0: hard byte cap for this stretch; < 0: unlimited */
+  long long      writtenInStretch;
+  unsigned       mySeekGen;
+  int            mobileBounded;
+  int            mobilePaused;      /* 1 if intentionally stopped by mobile-data gating */
+  int            bgPaused;          /* 1 if intentionally suspended by app background */
+  int            stalledWait;       /* 1 if aborted after 5 s zero-data while foreground playback waited */
+  int            diskErr;           /* 1 if pwrite failed (ENOSPC/EIO) */
+  int            retryAfterSec;     /* parsed Retry-After delta seconds on 429/503 */
+  int            hopStatus, hopAcceptRanges, hopHasCR;
+  long long      hopLen, hopTotal, hopStart, hopEnd;
+  char           hopCtype[128];
+  int            ready, failed;
+  double         rateT0, lastDataAt, lastFlushAt;
+  long long      rateBytes;
+  long long      diskChkBytes;
+  unsigned char *wbuf;
+  size_t         wlen, wcap;
+  long long      woff;
 } ProdCtx;
 
+static int prod_drain_buf(ProdCtx *u) {
+  if (!u->wlen) return 1;
+  if (!pwrite_locked(u->s, u->wbuf, u->wlen, u->woff)) {
+    /* Roll curPos back to woff so unpersisted bytes are NEVER published into s->rg[] */
+    u->curPos = u->woff;
+    u->wlen = 0;
+    u->diskErr = 1;
+    u->failed = 1;
+    return 0;
+  }
+  u->wlen = 0;
+  return 1;
+}
+
 static void prod_flush(ProdCtx *u) {
+  if (!prod_drain_buf(u)) {
+    VcSess *s = u->s;
+    pthread_mutex_lock(&s->mu);
+    s->pausedDisk = 1;
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+  }
   if (u->curPos <= u->flushMark) return;
   VcSess *s = u->s;
   int logPct = -1;
@@ -765,6 +944,7 @@ static void prod_flush(ProdCtx *u) {
   pthread_cond_broadcast(&s->cv);
   pthread_mutex_unlock(&s->mu);
   u->flushMark = u->curPos;
+  u->lastFlushAt = mono_s();
 
   if (logPct >= 0) {
     fprintf(stderr, "[vcache] cached %d%% (%.0f / %.0f MB, %.1f MB/s)\n",
@@ -778,7 +958,7 @@ static void prod_hdr(const char *line, void *ud) {
   if (!strncmp(line, "HTTP/", 5) && sscanf(line, "HTTP/%*s %d", &code) == 1) {
     u->hopStatus = code; u->hopAcceptRanges = 0; u->hopHasCR = 0;
     u->hopLen = -1; u->hopTotal = -1; u->hopStart = -1; u->hopEnd = -1;
-    u->hopCtype[0] = 0;
+    u->hopCtype[0] = 0; u->retryAfterSec = 0;
     u->ready = 0; u->failed = 0; /* reset on every new hop / retry */
     return;
   }
@@ -794,18 +974,24 @@ static void prod_hdr(const char *line, void *ud) {
     if (parse_ll_strict(v, NULL, &cl)) u->hopLen = cl;
   } else if (!strncasecmp(line, "accept-ranges:", 14)) {
     if (strcasestr(line + 14, "bytes")) u->hopAcceptRanges = 1;
+  } else if (!strncasecmp(line, "retry-after:", 12)) {
+    const char *v = line + 12;
+    while (*v == ' ' || *v == '\t') v++;
+    long long ra = -1;
+    if (parse_ll_strict(v, NULL, &ra) && ra > 0) {
+      if (ra > 8) ra = 8;
+      u->retryAfterSec = (int)ra;
+    }
   } else if (!strncasecmp(line, "content-type:", 13)) {
     const char *v = line + 13;
     while (*v == ' ' || *v == '\t') v++;
     snprintf(u->hopCtype, sizeof u->hopCtype, "%.*s", (int)strcspn(v, "\r\n"), v);
   } else if (line[0] == '\r' || line[0] == '\n') {
     if (u->hopStatus < 200 || (u->hopStatus >= 300 && u->hopStatus < 400)) return;
-    /* 4xx/5xx: mark hop failed and let stream_worker decide retry vs fail-fast */
     if (u->hopStatus >= 400) {
       u->failed = 1;
       return;
     }
-    /* 2xx non-media content-type (HLS playlist, DASH manifest, HTML/JSON error page) */
     if (bad_media_ctype(u->hopCtype)) {
       u->failed = 1;
       pthread_mutex_lock(&u->s->mu);
@@ -816,11 +1002,10 @@ static void prod_hdr(const char *line, void *ud) {
       pthread_mutex_unlock(&u->s->mu);
       return;
     }
-    /* Validate 206 vs 200 strictly BEFORE touching s->size */
     if (u->hopStatus == 206) {
       if (!u->hopHasCR || u->hopStart != u->reqFrom) { u->failed = 1; return; }
     } else if (u->hopStatus == 200) {
-      if (u->reqFrom > 0) { u->failed = 1; return; } /* server ignored non-zero Range */
+      if (u->reqFrom > 0) { u->failed = 1; return; }
     } else {
       u->failed = 1;
       return;
@@ -828,14 +1013,27 @@ static void prod_hdr(const char *line, void *ud) {
 
     long long totalSize = (u->hopStatus == 206 && u->hopTotal > 0) ? u->hopTotal
                         : (u->hopStatus == 200 && u->hopLen > 0) ? u->hopLen : 0;
+    if (totalSize > VC_MAX_FILE_SIZE) totalSize = 0;
+
     VcSess *s = u->s;
     pthread_mutex_lock(&s->mu);
     if (!s->initDone) {
-      if (totalSize > 0) s->size = totalSize;
       if (u->hopStatus == 206 || u->hopAcceptRanges) s->rangeOk = 1;
       else if (s->rangeOk < 0) s->rangeOk = 0;
       if (u->hopCtype[0] && !s->ctype[0]) snprintf(s->ctype, sizeof s->ctype, "%s", u->hopCtype);
-      if (s->size <= 0) s->initFail = 1;
+      /* Require server-confirmed Content-Length / Content-Range total (reject chunked unknown-length streams) */
+      if (totalSize > 0) s->size = totalSize;
+      else s->size = 0;
+      /* Non-Range servers on metered mobile data or larger than budget cannot resume if capped:
+         fail init fast so player.c falls back cleanly to direct linear streaming (no 8 MB / budget guillotine). */
+      if (s->size <= 0 || (s->rangeOk == 0 && (vcache_metered() || s->size > s->budget))) {
+        s->initFail = 1;
+      } else if (!u->mobileBounded && s->size > s->budget && u->maxBytes > 0) {
+        /* Sliding-window film: leave seek headroom on initial fill instead of saturating 100% of budget */
+        long long initCap = calc_horizon(s, 0);
+        if (initCap > 0 && initCap < u->maxBytes) u->maxBytes = initCap;
+      }
+      if (!s->initFail && s->size > 0 && s->prodEnd <= 0) s->prodEnd = s->size;
       s->initDone = 1;
       pthread_cond_broadcast(&s->cv);
     } else {
@@ -848,6 +1046,10 @@ static void prod_hdr(const char *line, void *ud) {
 
     u->curPos = u->reqFrom;
     u->flushMark = u->reqFrom;
+    u->wlen = 0;
+    u->woff = u->reqFrom;
+    u->lastDataAt = mono_s();
+    u->lastFlushAt = u->lastDataAt;
     u->ready = 1;
   }
 }
@@ -860,14 +1062,35 @@ static int prod_body(const unsigned char *p, size_t n, void *ud) {
     prod_flush(u);
     return 0;
   }
-  if (!p || !n) return 1;
-  if (!u->ready) return 0;
-
-  /* Stop immediately if user turned Video cache off mid-stretch */
   if (vcache_mode() <= 0) {
     prod_flush(u);
     return 0;
   }
+
+  int waiting = __atomic_load_n(&s->waiters, __ATOMIC_RELAXED);
+  double now = mono_s();
+
+  /* Suspend background prefetch cleanly while app is in non-PiP background */
+  if (!waiting && __atomic_load_n(&gBgPaused, __ATOMIC_ACQUIRE)) {
+    u->bgPaused = 1;
+    prod_flush(u);
+    return 0;
+  }
+
+  /* Progress heartbeat from libcurl (~1 Hz): flush pending bytes & recycle silent stalls promptly */
+  if (!p || !n) {
+    if (u->ready) {
+      if (u->curPos > u->flushMark && (waiting > 0 || now - u->lastFlushAt >= 0.15)) prod_flush(u);
+      if (waiting > 0 && u->lastDataAt > 0 && now - u->lastDataAt >= 5.0) {
+        u->stalledWait = 1;
+        prod_flush(u);
+        return 0;
+      }
+    }
+    return 1;
+  }
+  if (!u->ready) return 0;
+  u->lastDataAt = now;
 
   /* Check if we switched onto metered mobile data mid-stream (guards BOTH ahead and wrap-around behind!) */
   if (!u->mobileBounded && vcache_metered()) {
@@ -878,24 +1101,17 @@ static int prod_body(const unsigned char *p, size_t n, void *ud) {
     if (outside) { u->mobilePaused = 1; prod_flush(u); return 0; }
   }
 
-  /* Respect hard stretch ceiling (budget room, requested range end, mobile 8 MB step) */
-  if (u->maxBytes >= 0 && u->writtenInStretch + (long long)n > u->maxBytes) {
+  /* Respect hard stretch ceiling (budget room, requested range end, mobile step) */
+  size_t take = n;
+  int hitCap = 0;
+  if (u->maxBytes >= 0 && u->writtenInStretch + (long long)take >= u->maxBytes) {
     long long rem = u->maxBytes - u->writtenInStretch;
-    if (rem > 0) {
-      if (pwrite_locked(s, p, (size_t)rem, u->curPos)) {
-        u->curPos += rem;
-        u->writtenInStretch += rem;
-      } else {
-        u->diskErr = 1;
-        u->failed = 1;
-      }
-    }
-    prod_flush(u);
-    return 0;
+    take = rem > 0 ? (size_t)rem : 0;
+    hitCap = 1;
   }
 
   /* Periodic disk reserve check (outside mu, every 16 MB) */
-  u->diskChkBytes += (long long)n;
+  u->diskChkBytes += (long long)take;
   if (u->diskChkBytes >= 16 * VC_MB) {
     u->diskChkBytes = 0;
     char dir[1024];
@@ -904,12 +1120,12 @@ static int prod_body(const unsigned char *p, size_t n, void *ud) {
     long long res = vc_reserve_mb();
     if (fr >= 0 && fr < res) {
       prod_flush(u);
-      /* Try reclaiming own stale cache before pausing disk */
       pthread_mutex_lock(&s->mu);
       long long ap = s->playPos;
       int cp = s->canPunch;
       pthread_mutex_unlock(&s->mu);
-      if (!cp || evict_unlocked(s, ap, VC_EVICT_STEP, vc_align_bytes(), 1) <= 0 || free_mb_at(dir) < res) {
+      long long needB = (res - fr + 64) * VC_MB;
+      if (!cp || evict_for_space(s, ap, needB, 1) <= 0 || free_mb_at(dir) < res) {
         fprintf(stderr, "[vcache] low disk (%lld MB free): pausing background cache\n", fr);
         pthread_mutex_lock(&s->mu);
         s->pausedDisk = 1;
@@ -917,24 +1133,32 @@ static int prod_body(const unsigned char *p, size_t n, void *ud) {
         pthread_mutex_unlock(&s->mu);
         return 0;
       }
+      clamp_budget_after_low_disk(s, dir);
     }
   }
 
-  if (!pwrite_locked(s, p, n, u->curPos)) {
-    u->diskErr = 1;
-    u->failed = 1;
-    prod_flush(u);
-    pthread_mutex_lock(&s->mu);
-    s->pausedDisk = 1;
-    pthread_cond_broadcast(&s->cv);
-    pthread_mutex_unlock(&s->mu);
-    return 0;
+  /* Batch small (<=16 KB mbedTLS) writes in 128 KB userspace buffer to cut pwrite/rwlock churn 8x */
+  if (take > 0) {
+    if (u->wbuf && take < u->wcap) {
+      if (u->wlen + take > u->wcap) {
+        if (!prod_drain_buf(u)) { prod_flush(u); return 0; }
+      }
+      if (u->wlen == 0) u->woff = u->curPos;
+      memcpy(u->wbuf + u->wlen, p, take);
+      u->wlen += take;
+    } else {
+      if (!prod_drain_buf(u)) { prod_flush(u); return 0; }
+      if (!pwrite_locked(s, p, take, u->curPos)) {
+        u->diskErr = 1; u->failed = 1;
+        prod_flush(u);
+        return 0;
+      }
+    }
+    u->curPos += (long long)take;
+    u->writtenInStretch += (long long)take;
+    u->rateBytes += (long long)take;
   }
-  u->curPos += (long long)n;
-  u->writtenInStretch += (long long)n;
-  u->rateBytes += (long long)n;
 
-  double now = mono_s();
   if (now - u->rateT0 >= 1.0) {
     double bps = (double)u->rateBytes / (now - u->rateT0);
     pthread_mutex_lock(&s->mu);
@@ -944,17 +1168,34 @@ static int prod_body(const unsigned char *p, size_t n, void *ud) {
     u->rateBytes = 0;
   }
 
-  int waiting = __atomic_load_n(&s->waiters, __ATOMIC_RELAXED);
-  long long thresh = waiting > 0 ? VC_PUB_WAIT_B : VC_PUB_BG_B;
-  if (u->curPos - u->flushMark >= thresh) prod_flush(u);
+  if (hitCap) {
+    prod_flush(u);
+    return 0;
+  }
+
+  long long unpub = u->curPos - u->flushMark;
+  int shouldFlush = (waiting > 0 && (unpub >= VC_PUB_WAIT_B || now - u->lastFlushAt >= 0.03))
+                 || (u->flushMark == u->reqFrom && unpub >= VC_PUB_FIRST_B)
+                 || (unpub >= VC_PUB_BG_B)
+                 || (now - u->lastFlushAt >= 0.15);
+  if (shouldFlush) prod_flush(u);
   return 1;
 }
 
 static void *stream_worker(void *arg) {
   VcSess *s = arg;
   plat_thread_background(8);
+
+  /* Probe hole-punch support off the main UI thread (cached once per process) */
+  int canP = probe_punch(s->fd);
+  pthread_mutex_lock(&s->mu);
+  s->canPunch = canP;
+  pthread_mutex_unlock(&s->mu);
+
+  unsigned char *wbuf = malloc(VC_WBUF_B);
   NetPipe *pipe = net_pipe_new();
   if (!pipe) {
+    free(wbuf);
     pthread_mutex_lock(&s->mu);
     s->initFail = 1; s->initDone = 1;
     pthread_cond_broadcast(&s->cv);
@@ -965,7 +1206,9 @@ static void *stream_worker(void *arg) {
 
   int backoffMs = 400;
   int initTries = 0;
-  int evictFailBackoff = 0;
+  double evictRetryAt = 0;
+  long long evictLastPlay = -1;
+  unsigned seenEvictReset = 0;
 
   while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
     long long gs = 0, ge = -1, stretchMax = -1;
@@ -979,17 +1222,23 @@ static void *stream_worker(void *arg) {
 
     pthread_mutex_lock(&s->mu);
     for (;;) {
-      if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail) break;
+      if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail || s->permDead) break;
+
+      /* Reset timed eviction backoff if settings changed or playback cursor moved meaningfully */
+      if (s->evictResetGen != seenEvictReset) { seenEvictReset = s->evictResetGen; evictRetryAt = 0; }
+      if (evictRetryAt > 0 && evictLastPlay >= 0 && llabs(s->playPos - evictLastPlay) >= 8 * VC_MB) evictRetryAt = 0;
+      int evictBlocked = evictRetryAt > 0 && mono_s() < evictRetryAt;
 
       int mobileBlk = vcache_metered();
       int modeOn = vcache_mode() > 0 && s->budget > 0;
+      int bgSusp = __atomic_load_n(&gBgPaused, __ATOMIC_ACQUIRE) && __atomic_load_n(&s->waiters, __ATOMIC_RELAXED) == 0;
 
       /* Initial connect at t=0: discover size + redirect + start caching from byte 0 */
       if (!s->initDone) {
         gs = 0;
         ge = mobileBlk ? VC_MOBILE_STEP : -1;
         if (!modeOn) {
-          stretchMax = 0; /* discover headers only if mode turned off before init finished */
+          stretchMax = 0;
         } else if (mobileBlk) {
           stretchMax = (s->budget < VC_MOBILE_STEP) ? s->budget : VC_MOBILE_STEP;
         } else {
@@ -1001,9 +1250,16 @@ static void *stream_worker(void *arg) {
         break;
       }
 
-      /* If user turned Video cache OFF mid-playback, route urgent misses to passthrough without evicting */
+      /* Non-PiP background pause: idle cleanly without hammering radio/Doze or tripping prodErr */
+      if (bgSusp) {
+        s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
+        cond_wait_ms(&s->cv, &s->mu, 500);
+        continue;
+      }
+
+      /* If user turned Video cache OFF mid-playback, let urgent misses route through passthrough */
       if (!modeOn) {
-        s->prodActive = 0; s->prodPos = -1; s->pausedMobile = 0;
+        s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedMobile = 0;
         if (s->wantPos >= 0) {
           s->pausedDisk = 1;
           s->wantPos = -1;
@@ -1013,8 +1269,8 @@ static void *stream_worker(void *arg) {
         continue;
       }
 
-      /* Proactive trim if user lowered budget mid-stream (e.g. full -> 2 GB) */
-      if (s->cachedBytes > s->budget + 4 * VC_MB && s->canPunch && !evictFailBackoff) {
+      /* Proactive trim if user lowered budget mid-stream (e.g. full -> 2 GB), even when complete == 1 */
+      if (s->cachedBytes > s->budget + 4 * VC_MB && s->canPunch && !evictBlocked) {
         long long excess = s->cachedBytes - s->budget;
         evictWant = excess > VC_EVICT_STEP ? VC_EVICT_STEP : excess;
         evictMin = vc_align_bytes();
@@ -1025,7 +1281,7 @@ static void *stream_worker(void *arg) {
       }
 
       if (s->complete) {
-        s->prodActive = 0; s->prodPos = -1; s->pausedMobile = 0;
+        s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedMobile = 0;
         cond_wait_ms(&s->cv, &s->mu, 1000);
         continue;
       }
@@ -1044,6 +1300,10 @@ static void *stream_worker(void *arg) {
         }
       }
 
+      long long bgMinEvict = s->budget / 4;
+      if (bgMinEvict > 16 * VC_MB) bgMinEvict = 16 * VC_MB;
+      if (bgMinEvict < vc_align_bytes()) bgMinEvict = vc_align_bytes();
+
       /* Priority 2: continuous fill from playPos -> EOF (and wrap [0, playPos) ONLY when full film fits in budget) */
       if (!urgent) {
         if (s->rangeOk == 0) {
@@ -1051,33 +1311,37 @@ static void *stream_worker(void *arg) {
           if (avail0 >= s->size) { s->complete = 1; continue; }
           if (avail0 > 0) {
             /* Non-Range server interrupted mid-file: cannot resume; wake main waiters to exit/fallback */
-            s->prodActive = 0; s->prodPos = -1;
-            s->prodErr = 4;
+            s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
+            s->prodErr = VC_MAX_PROD_ERR;
+            s->permDead = 1;
             pthread_cond_broadcast(&s->cv);
-            cond_wait_ms(&s->cv, &s->mu, 1000);
-            continue;
+            break;
           }
           gs = 0; ge = s->size;
         } else {
           int fitsWhole = s->size <= s->budget;
           if (!rg_next_gap_ex(s, s->playPos, fitsWhole, &gs, &ge)) {
             if (fitsWhole) {
-              s->complete = 1; s->prodActive = 0; s->prodPos = -1; s->pausedMobile = 0;
+              s->complete = 1; s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedMobile = 0;
               logComplete = 1;
               logCompleteMb = (double)s->size / VC_MB;
               pthread_cond_broadcast(&s->cv);
               break;
             }
-            /* Sliding-window film reached EOF from playPos: idle until playPos seeks into an uncached stretch */
-            s->prodActive = 0; s->prodPos = -1; s->pausedMobile = 0;
+            s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedMobile = 0;
             cond_wait_ms(&s->cv, &s->mu, 500);
             continue;
           }
           if (!fitsWhole) {
-            long long horizon = s->playPos + (s->budget * 3) / 4;
-            if (horizon < s->playPos + 32 * VC_MB) horizon = s->playPos + 32 * VC_MB;
-            if (gs >= horizon) {
-              s->prodActive = 0; s->prodPos = -1; s->pausedMobile = 0;
+            long long horizon = calc_horizon(s, s->playPos);
+            /* Hysteresis prevents 500 ms micro-Range request storms once horizon is reached */
+            long long minHorizonStep = s->budget / 8;
+            if (minHorizonStep > 32 * VC_MB) minHorizonStep = 32 * VC_MB;
+            if (minHorizonStep < bgMinEvict) minHorizonStep = bgMinEvict;
+            long long spanToHorizon = horizon - gs;
+            int closeToPlay = (gs - s->playPos) <= 32 * VC_MB;
+            if (gs >= horizon || (horizon < s->size && spanToHorizon < minHorizonStep && !closeToPlay)) {
+              s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedMobile = 0;
               cond_wait_ms(&s->cv, &s->mu, 500);
               continue;
             }
@@ -1090,7 +1354,7 @@ static void *stream_worker(void *arg) {
       if (mobileBlk) {
         long long ahead = gs - s->playPos;
         if (!urgent && (gs < s->playPos || ahead >= VC_MOBILE_LOW)) {
-          s->prodActive = 0; s->prodPos = -1;
+          s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
           s->pausedMobile = 1;
           cond_wait_ms(&s->cv, &s->mu, 500);
           continue;
@@ -1102,23 +1366,24 @@ static void *stream_worker(void *arg) {
         s->pausedMobile = 0;
       }
 
-      /* Budget / eviction check (require batched eviction for background fill to prevent tiny Range storms) */
+      /* Budget / eviction check: require batched room for background fill and >= 4 MB room for urgent seeks */
       long long room = s->budget - s->cachedBytes;
-      long long bgMinEvict = s->budget / 4;
-      if (bgMinEvict > 16 * VC_MB) bgMinEvict = 16 * VC_MB;
-      if (bgMinEvict < vc_align_bytes()) bgMinEvict = vc_align_bytes();
-      long long bgMinFetch = (s->size > s->budget && !mobileBlk && !urgent) ? bgMinEvict : 1;
+      long long urgMinRoom = s->budget / 4;
+      if (urgMinRoom > 4 * VC_MB) urgMinRoom = 4 * VC_MB;
+      if (urgMinRoom < 1) urgMinRoom = 1;
+      long long needRoom = (s->size > s->budget && !mobileBlk)
+        ? (urgent ? (evictBlocked ? 1 : urgMinRoom) : bgMinEvict)
+        : 1;
 
-      if (room < bgMinFetch) {
+      if (room < needRoom) {
         if (!s->canPunch) {
-          s->pausedDisk = 1; s->prodActive = 0; s->prodPos = -1;
+          s->pausedDisk = 1; s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
           pthread_cond_broadcast(&s->cv);
           cond_wait_ms(&s->cv, &s->mu, 1000);
           continue;
         }
-        if (evictFailBackoff) {
-          evictFailBackoff = 0;
-          s->prodActive = 0; s->prodPos = -1;
+        if (evictBlocked) {
+          s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
           if (urgent) { s->pausedDisk = 1; pthread_cond_broadcast(&s->cv); }
           cond_wait_ms(&s->cv, &s->mu, 500);
           continue;
@@ -1126,7 +1391,7 @@ static void *stream_worker(void *arg) {
         needEvict = 1;
         evictWant = VC_EVICT_STEP;
         evictMin = urgent ? vc_align_bytes() : bgMinEvict;
-        evictAllowAhead = urgent ? 2 : 1; /* 1: reclaim dead far-ahead ranges after backward seeks */
+        evictAllowAhead = urgent ? 2 : 1; /* 1: only beyond active forward horizon; 2: reclaim aggressively */
         anchorPos = urgent ? gs : s->playPos;
         break;
       }
@@ -1136,7 +1401,6 @@ static void *stream_worker(void *arg) {
         long long lim = room < VC_SLICE_B ? room : VC_SLICE_B;
         if (ge > gs + lim) ge = gs + lim;
       }
-      /* Always enforce BOTH budget room AND [gs, ge) span (protects mobile cap even on 200 OK servers!) */
       stretchMax = room;
       if (ge > gs && (ge - gs) < stretchMax) stretchMax = ge - gs;
       myGen = __atomic_load_n(&s->seekGen, __ATOMIC_ACQUIRE);
@@ -1149,8 +1413,8 @@ static void *stream_worker(void *arg) {
       continue;
     }
 
-    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail) {
-      s->prodActive = 0; s->prodPos = -1;
+    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail || s->permDead) {
+      s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
       pthread_mutex_unlock(&s->mu);
       break;
     }
@@ -1158,15 +1422,16 @@ static void *stream_worker(void *arg) {
     if (needEvict) {
       pthread_mutex_unlock(&s->mu);
       if (evict_unlocked(s, anchorPos, evictWant, evictMin, evictAllowAhead) <= 0) {
-        evictFailBackoff = 1;
+        evictRetryAt = mono_s() + 1.0;
+        evictLastPlay = anchorPos;
         pthread_mutex_lock(&s->mu);
-        s->prodActive = 0; s->prodPos = -1;
+        s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1;
         if (urgent) s->pausedDisk = 1;
         pthread_cond_broadcast(&s->cv);
         cond_wait_ms(&s->cv, &s->mu, 500);
         pthread_mutex_unlock(&s->mu);
       } else {
-        evictFailBackoff = 0;
+        evictRetryAt = 0;
       }
       continue;
     }
@@ -1176,36 +1441,58 @@ static void *stream_worker(void *arg) {
     int openEnd = (ge < 0) || (s->size > 0 && ge >= s->size);
     int wasInit = s->initDone;
     long long playSnap = s->playPos;
-    int canP = s->canPunch;
+    int canPNow = s->canPunch;
     pthread_mutex_unlock(&s->mu);
 
-    /* Check disk free space BEFORE clearing pausedDisk (prevents 2 s flicker) */
+    /* Check disk free space BEFORE marking prodActive (prevents flicker & multi-slice reclaims) */
     if (!urgent && wasInit) {
       char dir[1024];
       cache_dir(dir, sizeof dir);
       long long fr = free_mb_at(dir);
       long long res = vc_reserve_mb();
       if (fr >= 0 && fr < res) {
-        if (!canP || evict_unlocked(s, playSnap, VC_EVICT_STEP, vc_align_bytes(), 1) <= 0 || free_mb_at(dir) < res) {
+        long long needB = (res - fr + 64) * VC_MB;
+        if (!canPNow || evict_for_space(s, playSnap, needB, 1) <= 0 || free_mb_at(dir) < res) {
           pthread_mutex_lock(&s->mu);
-          s->prodActive = 0; s->prodPos = -1; s->pausedDisk = 1;
+          s->prodActive = 0; s->prodPos = -1; s->prodEnd = -1; s->pausedDisk = 1;
           pthread_cond_broadcast(&s->cv);
-          cond_wait_ms(&s->cv, &s->mu, 2000);
+          double diskUntil = mono_s() + 2.0;
+          while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) && mono_s() < diskUntil
+                 && __atomic_load_n(&s->seekGen, __ATOMIC_ACQUIRE) == myGen) {
+            int rem = (int)((diskUntil - mono_s()) * 1000.0);
+            if (rem <= 0) break;
+            cond_wait_ms(&s->cv, &s->mu, rem > 250 ? 250 : rem);
+          }
           pthread_mutex_unlock(&s->mu);
           continue;
         }
+        clamp_budget_after_low_disk(s, dir);
       }
     }
 
+    /* Re-validate under mu right before setting prodActive = 1 (eliminates seek-vs-prodActive=0 livelock!) */
     pthread_mutex_lock(&s->mu);
-    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail) {
+    if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->initFail || s->permDead) {
       pthread_mutex_unlock(&s->mu);
       break;
     }
+    if (wasInit && (__atomic_load_n(&s->seekGen, __ATOMIC_ACQUIRE) != myGen
+                    || (!urgent && s->wantPos >= 0)
+                    || vcache_mode() <= 0 || s->budget <= 0
+                    || (__atomic_load_n(&gBgPaused, __ATOMIC_ACQUIRE) && __atomic_load_n(&s->waiters, __ATOMIC_RELAXED) == 0))) {
+      pthread_mutex_unlock(&s->mu);
+      continue;
+    }
+    int forceFresh = s->netFresh;
+    s->netFresh = 0;
     s->prodPos = gs;
+    s->prodEnd = openEnd ? (s->size > 0 ? s->size : VC_MAX_FILE_SIZE) : ge;
+    s->prodGen = myGen;
     s->prodActive = 1;
     s->pausedDisk = 0;
     pthread_mutex_unlock(&s->mu);
+
+    if (forceFresh) net_pipe_fresh(pipe);
 
     char hdr[700];
     build_hdrs(hdr, sizeof hdr, bhdr, gs, openEnd ? -1 : ge - 1);
@@ -1221,21 +1508,29 @@ static void *stream_worker(void *arg) {
     u.mySeekGen = myGen;
     u.mobileBounded = mobileBounded;
     u.rateT0 = mono_s();
+    u.lastDataAt = u.rateT0;
+    u.lastFlushAt = u.rateT0;
+    u.wbuf = wbuf;
+    u.wcap = wbuf ? VC_WBUF_B : 0;
+    u.woff = gs;
 
-    int st = net_pipe_run(pipe, url, hdr, 0, prod_hdr, prod_body, &u, 20, 10000);
+    int stallSec = wasInit ? 10 : 15;
+    long connMs = wasInit ? 6000 : 10000;
+    int st = net_pipe_run(pipe, url, hdr, 0, prod_hdr, prod_body, &u, stallSec, connMs);
     prod_flush(&u);
 
-    int logInitFail = 0, logHttp = 0, permDead = 0;
+    int logInitFail = 0, logHttp = 0, permDeadNow = 0;
     pthread_mutex_lock(&s->mu);
     s->prodActive = 0;
     s->prodPos = -1;
+    s->prodEnd = -1;
     int pivoted = __atomic_load_n(&s->seekGen, __ATOMIC_ACQUIRE) != myGen
                || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE);
 
     if (!s->initDone) {
       initTries++;
       int code = u.hopStatus > 0 ? u.hopStatus : (st > 0 ? st : 0);
-      if (code >= 400 && code < 500 && code != 429) initTries = 2; /* 401/403/404/410 won't recover */
+      if (code >= 400 && code < 500 && code != 429) initTries = 2;
       if (initTries >= 2) {
         s->initFail = 1; s->initDone = 1; s->initHttpStatus = code;
         logInitFail = 1; logHttp = code;
@@ -1256,29 +1551,66 @@ static void *stream_worker(void *arg) {
 
     int needBackoff = 0;
     int hcode = u.hopStatus;
-    if (pivoted || u.mobilePaused || u.diskErr || s->pausedDisk || u.curPos > gs) {
+    if (pivoted || u.mobilePaused || u.bgPaused || u.diskErr || s->pausedDisk || u.curPos > gs) {
       s->prodErr = 0;
+      s->backoffUntil = 0;
       backoffMs = 400;
+      if (u.stalledWait) net_pipe_fresh(pipe);
+    } else if (u.stalledWait) {
+      /* Foreground reader starved for 5 s: force immediate fresh TCP/TLS reconnect once before backing off */
+      s->prodErr++;
+      net_pipe_fresh(pipe);
+      if (s->prodErr >= 2) needBackoff = 1;
     } else if (hcode == 401 || hcode == 403 || hcode == 404 || hcode == 410) {
-      s->prodErr = 4;
-      permDead = 1;
+      s->prodErr = VC_MAX_PROD_ERR;
+      s->permDead = 1;
+      permDeadNow = 1;
     } else {
       s->prodErr++;
       needBackoff = 1;
+      net_pipe_fresh(pipe);
     }
-    pthread_cond_broadcast(&s->cv);
-    if (permDead) {
+
+    if (permDeadNow) {
+      pthread_cond_broadcast(&s->cv);
       pthread_mutex_unlock(&s->mu);
       fprintf(stderr, "[vcache] upstream permanently refused (HTTP %d): stopping background cache\n", hcode);
       break;
     }
+
+    /* Enforce real deadline-based exponential backoff without letting client_thread wake us in < 1 ms! */
     if (needBackoff && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
-      cond_wait_ms(&s->cv, &s->mu, backoffMs);
-      if (backoffMs < 6000) backoffMs *= 2;
+      int delayMs = backoffMs;
+      double nowB = mono_s();
+      if (u.retryAfterSec > 0) {
+        int raMs = u.retryAfterSec * 1000;
+        if (raMs > 8000) raMs = 8000;
+        if (raMs > delayMs) delayMs = raMs;
+        s->retryAfterUntil = nowB + (double)raMs / 1000.0;
+      }
+      if (delayMs > 8000) delayMs = 8000;
+      s->backoffUntil = nowB + (double)delayMs / 1000.0;
+      if (s->prodErr >= VC_MAX_PROD_ERR) pthread_cond_broadcast(&s->cv);
+      while (!__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) && !s->netFresh) {
+        double tNow = mono_s();
+        double hardUntil = s->retryAfterUntil;
+        double softUntil = (__atomic_load_n(&s->seekGen, __ATOMIC_ACQUIRE) == myGen) ? s->backoffUntil : 0;
+        double until = hardUntil > softUntil ? hardUntil : softUntil;
+        if (until <= tNow) break;
+        int rem = (int)((until - tNow) * 1000.0);
+        if (rem <= 0) break;
+        cond_wait_ms(&s->cv, &s->mu, rem > 250 ? 250 : rem);
+      }
+      s->backoffUntil = 0;
+      if (mono_s() >= s->retryAfterUntil) s->retryAfterUntil = 0;
+      if (backoffMs < 4000) backoffMs *= 2;
+    } else {
+      pthread_cond_broadcast(&s->cv);
     }
     pthread_mutex_unlock(&s->mu);
   }
 
+  free(wbuf);
   net_pipe_free(pipe);
   sess_drop(s);
   return NULL;
@@ -1293,6 +1625,8 @@ typedef struct {
   const char *pendHdr;
   size_t      pendHdrLen;
   int        *hdrSent;         /* shared across segments so HTTP 206 commits only after valid data/headers */
+  int         maxWaitSec;      /* 0 = indefinite during paused playback; 15 = bounded probes */
+  int         sockErr;         /* 1 if local client socket closed / stopped */
   int         hopStatus, hopHasCR;
   long long   hopStart, hopEnd;
   char        hopCtype[128];
@@ -1331,6 +1665,7 @@ static void probe_hdr(const char *line, void *ud) {
     }
     if (u->hdrSent && !*u->hdrSent && u->pendHdr && u->pendHdrLen > 0) {
       if (!send_all_ex(u->sock, u->pendHdr, u->pendHdrLen, &u->s->stop, 10)) {
+        u->sockErr = 1;
         u->failed = 1;
         return;
       }
@@ -1344,30 +1679,38 @@ static int probe_body(const unsigned char *p, size_t n, void *ud) {
   ProbeCtx *u = ud;
   VcSess *s = u->s;
   if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || u->failed) return 0;
-  if (!p || !n) return sock_closed(u->sock) ? 0 : 1;
+  if (!p || !n) {
+    if (sock_closed(u->sock)) { u->sockErr = 1; return 0; }
+    return 1;
+  }
   if (!u->ready) return 0;
 
   long long remain = u->reqTo - u->curPos + 1;
   if (remain <= 0) return 0;
   size_t take = (long long)n > remain ? (size_t)remain : n;
 
-  if (!send_all_ex(u->sock, p, take, &s->stop, 15)) {
+  if (!send_all_ex(u->sock, p, take, &s->stop, u->maxWaitSec)) {
+    u->sockErr = 1;
     u->failed = 1;
     return 0;
   }
   u->curPos += (long long)take;
-  return u->hopStatus == 206 ? 1 : (u->curPos <= u->reqTo); /* 206: read to natural end to keep TCP alive */
+  return u->hopStatus == 206 ? 1 : (u->curPos <= u->reqTo);
 }
 
-/* Serve exact byte span [spanA, spanB] to client socket c using race-free disk hits + kept-alive probe NetPipe.
-   Read-only wrt disk cache (never fragments s->rg[] or races eviction).
-   If hdrSent != NULL && !*hdrSent, commits pendHdr right before the first valid body bytes so upstream
-   errors (429/503/403/404) can be returned verbatim when the entire span missed disk. */
+/* Serve exact byte span [spanA, spanB] to client socket c using race-free disk hits + gated kept-alive probe NetPipe.
+   Read-only wrt disk cache (never fragments s->rg[] or races eviction). */
 static int serve_probe_span(VcSess *s, int c, NetPipe **npInOut, const char *url, const char *bhdr,
                             long long spanA, long long spanB, unsigned char *buf,
-                            const char *pendHdr, size_t pendHdrLen, int *hdrSent, int *upStatusOut) {
+                            const char *pendHdr, size_t pendHdrLen, int *hdrSent, int *upStatusOut,
+                            int maxWaitSec, int bypassGate) {
   if (upStatusOut) *upStatusOut = 0;
   long long pos = spanA;
+  long long fsz = 0;
+  pthread_mutex_lock(&s->mu);
+  fsz = s->size;
+  pthread_mutex_unlock(&s->mu);
+
   while (pos <= spanB && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
     long long avail = -1, nextC = -1;
     ssize_t r = read_cached_chunk(s, pos, spanB - pos + 1, buf, &avail, &nextC);
@@ -1376,22 +1719,24 @@ static int serve_probe_span(VcSess *s, int c, NetPipe **npInOut, const char *url
         if (!send_all_ex(c, pendHdr, pendHdrLen, &s->stop, 10)) return 0;
         *hdrSent = 1;
       }
-      if (!send_all_ex(c, buf, (size_t)r, &s->stop, 15)) return 0;
+      if (!send_all_ex(c, buf, (size_t)r, &s->stop, maxWaitSec)) return 0;
       pos += r;
       continue;
     }
     if (r < 0) return 0;
 
     /* Avoid t=0 startup stampede (net_size, mkv_open, subs_os_hash): if stream_worker is actively
-       streaming right behind pos (<= 256 KB away), wait briefly for its first flush to land on disk */
+       streaming right behind pos (<= 256 KB away), bump waiters so stream_worker flushes at 16 KB promptly */
     int waitedHit = 0;
     pthread_mutex_lock(&s->mu);
     if (s->prodActive && s->prodPos >= 0 && pos >= s->prodPos && (pos - s->prodPos) <= 256 * 1024) {
+      __atomic_add_fetch(&s->waiters, 1, __ATOMIC_RELAXED);
       double deadline = mono_s() + 0.4;
       while (rg_avail_at(s, pos) <= pos && s->prodActive && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
         if (mono_s() >= deadline || sock_closed(c)) break;
-        cond_wait_ms(&s->cv, &s->mu, 40);
+        cond_wait_ms(&s->cv, &s->mu, 30);
       }
+      __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED);
       if (rg_avail_at(s, pos) > pos) waitedHit = 1;
     }
     int rangeOk = s->rangeOk;
@@ -1403,10 +1748,19 @@ static int serve_probe_span(VcSess *s, int c, NetPipe **npInOut, const char *url
       return 0;
     }
 
+    int isMeta = bypassGate || pos < VC_KEEP_END || (fsz > 0 && pos >= fsz - VC_KEEP_END) || (spanB - spanA + 1) <= 4096;
+    if (!bypassGate && !probe_gate_enter(s, c, pos, spanB - pos + 1, isMeta)) {
+      if (upStatusOut) *upStatusOut = 503;
+      return 0;
+    }
+
     long long fetchEnd = spanB;
     if (nextC > pos && nextC - 1 < fetchEnd) fetchEnd = nextC - 1;
     if (!*npInOut) *npInOut = probe_take(s);
-    if (!*npInOut) return 0;
+    if (!*npInOut) {
+      if (!bypassGate) probe_gate_leave(s);
+      return 0;
+    }
 
     char hdr[700];
     build_hdrs(hdr, sizeof hdr, bhdr, pos, fetchEnd);
@@ -1416,8 +1770,10 @@ static int serve_probe_span(VcSess *s, int c, NetPipe **npInOut, const char *url
     u.reqFrom = pos; u.reqTo = fetchEnd;
     u.curPos = pos;
     u.pendHdr = pendHdr; u.pendHdrLen = pendHdrLen; u.hdrSent = hdrSent;
+    u.maxWaitSec = maxWaitSec;
 
     net_pipe_run(*npInOut, url, hdr, 0, probe_hdr, probe_body, &u, 15, 8000);
+    if (!bypassGate) probe_gate_leave(s);
     if (u.hopStatus > 0 && upStatusOut) *upStatusOut = u.hopStatus;
     if (u.failed || u.curPos <= pos) return 0;
     pos = u.curPos;
@@ -1425,7 +1781,7 @@ static int serve_probe_span(VcSess *s, int c, NetPipe **npInOut, const char *url
   return pos > spanB;
 }
 
-/* ---- transparent 1-RTT upstream multipart/byteranges passthrough (for large uncached batches) ---- */
+/* ---- transparent 1-RTT upstream multipart/byteranges passthrough ---- */
 typedef struct {
   VcSess   *s;
   int       sock;
@@ -1434,6 +1790,7 @@ typedef struct {
   int       hdrSent;
   int       hopStatus;
   long long hopLen;
+  long long sentBytes;
   char      hopCtype[192];
   int       ready, failed, notMulti;
 } MpCtx;
@@ -1488,7 +1845,12 @@ static int mp_body(const unsigned char *p, size_t n, void *ud) {
   if (__atomic_load_n(&u->s->stop, __ATOMIC_ACQUIRE) || u->failed) return 0;
   if (!p || !n) return sock_closed(u->sock) ? 0 : 1;
   if (!u->ready) return 0;
+  if (u->hopLen >= 0 && u->sentBytes + (long long)n > u->hopLen) {
+    u->failed = 1;
+    return 0;
+  }
   if (!send_all_ex(u->sock, p, n, &u->s->stop, 15)) { u->failed = 1; return 0; }
+  u->sentBytes += (long long)n;
   return 1;
 }
 
@@ -1500,7 +1862,7 @@ typedef struct {
 } RawRange;
 
 /* Returns: >0 number of valid parsed range specs, 0 if no Range header or syntactically invalid (ignore per RFC 7233),
-   -1 if Range header is syntactically valid with >maxParts (ignore -> 200 OK). */
+   -1 if Range header has >maxParts specs (rejected cleanly rather than silently downgrading a probe to 200 OK). */
 static int parse_ranges(const char *req, RawRange *out, int maxParts) {
   const char *p = req;
   const char *rg = NULL;
@@ -1519,7 +1881,7 @@ static int parse_ranges(const char *req, RawRange *out, int maxParts) {
   while (b < lineEnd) {
     while (b < lineEnd && (*b == ' ' || *b == '\t')) b++;
     if (b >= lineEnd) return 0;
-    if (n >= maxParts) return 0; /* > maxParts: ignore Range header rather than silently truncating 206 */
+    if (n >= maxParts) return -1;
 
     if (*b == '-') {
       const char *ep = NULL;
@@ -1528,7 +1890,6 @@ static int parse_ranges(const char *req, RawRange *out, int maxParts) {
       b = ep;
       while (b < lineEnd && (*b == ' ' || *b == '\t')) b++;
       if (b < lineEnd && *b != ',') return 0;
-      /* suf == 0 is syntactically valid per RFC 7233 and unsatisfiable (triggers 416 in resolve_ranges) */
       out[n++] = (RawRange){ suf, -1, 1, 0 };
     } else if (*b >= '0' && *b <= '9') {
       const char *ep = NULL;
@@ -1538,7 +1899,7 @@ static int parse_ranges(const char *req, RawRange *out, int maxParts) {
       long long to = -1;
       int openEnd = 1;
       if (b < lineEnd && *b >= '0' && *b <= '9') {
-        if (!parse_ll_strict(b, &ep, &to) || to < from) return 0; /* invalid syntax (e.g. 100-50): ignore Range */
+        if (!parse_ll_strict(b, &ep, &to) || to < from) return 0;
         b = ep;
         openEnd = 0;
       }
@@ -1576,10 +1937,10 @@ static int resolve_ranges(const RawRange *raw, int nRaw, long long size, VcRg *o
   return n;
 }
 
-/* Sort and coalesce overlapping or very close (<= mergeGap) multipart ranges so net_range_multi
-   never truncates overlapping parts and dense-scrub batches collapse into fewer upstream fetches. */
+/* Sort and coalesce overlapping or close (<= mergeGap) multipart ranges without signed overflow. */
 static int coalesce_parts(VcRg *parts, int n, long long mergeGap) {
   if (n <= 1) return n;
+  if (mergeGap < 0) mergeGap = 0;
   for (int i = 1; i < n; i++) {
     VcRg cur = parts[i];
     int j = i - 1;
@@ -1588,7 +1949,7 @@ static int coalesce_parts(VcRg *parts, int n, long long mergeGap) {
   }
   int m = 0;
   for (int i = 0; i < n; i++) {
-    if (m > 0 && parts[i].a <= parts[m - 1].b + 1 + mergeGap) {
+    if (m > 0 && (parts[i].a <= parts[m - 1].b || (parts[i].a - parts[m - 1].b - 1) <= mergeGap)) {
       if (parts[i].b > parts[m - 1].b) parts[m - 1].b = parts[i].b;
     } else {
       parts[m++] = parts[i];
@@ -1634,7 +1995,7 @@ static int parse_req_line(const char *req, char *methOut, size_t methCap, unsign
   else if (verLen == 8 && !memcmp(ver, "HTTP/1.0", 8)) *isHttp11Out = 0;
   else return 0;
 
-  if ((size_t)(sp2 - path) < 4 || memcmp(path, "/v/", 3) != 0) return -1; /* valid HTTP, unknown route -> 404 */
+  if ((size_t)(sp2 - path) < 4 || memcmp(path, "/v/", 3) != 0) return -1;
   const char *idStart = path + 3;
   if (idStart >= sp2 || *idStart < '0' || *idStart > '9') return -1;
   errno = 0;
@@ -1661,12 +2022,11 @@ static void send_http_err(int c, int code) {
   if (hl > 0 && (size_t)hl < sizeof h) send_all(c, h, (size_t)hl);
 }
 
-/* ---- local HTTP loopback client handler ---- */
+/* ---- local HTTP loopback client handler (runs at normal foreground priority for low-latency seek delivery) ---- */
 static void *client_thread(void *arg) {
   int c = (int)(intptr_t)arg;
-  plat_thread_background(4);
   {
-    struct timeval rtv = { 10, 0 }, stv = { 2, 0 };
+    struct timeval rtv = { 10, 0 }, stv = { 0, 250000 }; /* 250 ms send timeout -> prompt close on vcache_close() */
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof rtv);
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
     int one = 1, snd = 262144;
@@ -1709,7 +2069,6 @@ static void *client_thread(void *arg) {
 
     size_t hdrLen = (size_t)(hdrEnd - req);
     int pipelined = (hdrLen + 4 < got);
-    /* Strictly NUL-terminate at end of headers so pipelined request bytes can NEVER bleed into parsers */
     req[hdrLen + 2] = 0;
 
     char meth[16] = "";
@@ -1730,13 +2089,15 @@ static void *client_thread(void *arg) {
     /* Single-flight wait for initial size/content-type discovery by stream_worker */
     pthread_mutex_lock(&s->mu);
     while (!s->initDone && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
-      cond_wait_ms(&s->cv, &s->mu, 250);
+      cond_wait_ms(&s->cv, &s->mu, 100);
       if (sock_closed(c)) { pthread_mutex_unlock(&s->mu); sess_drop(s); goto done; }
     }
     int initFail = s->initFail || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) || s->size <= 0;
     int initHttp = s->initHttpStatus;
     int rangeOk = s->rangeOk;
+    int multiOk = s->multiOk;
     long long size = s->size;
+    long long playPosSnap = s->playPos;
     char url[4096], bhdr[512], ctype[128];
     snprintf(url, sizeof url, "%s", s->url);
     snprintf(bhdr, sizeof bhdr, "%s", s->hdrs);
@@ -1767,6 +2128,11 @@ static void *client_thread(void *arg) {
 
     RawRange rawRg[VC_MAX_PARTS];
     int nRaw = parse_ranges(req, rawRg, VC_MAX_PARTS);
+    if (nRaw < 0) {
+      send_http_err(c, 400);
+      sess_drop(s);
+      break;
+    }
     VcRg parts[VC_MAX_PARTS];
     int nParts = nRaw > 0 ? resolve_ranges(rawRg, nRaw, size, parts) : 0;
 
@@ -1774,17 +2140,17 @@ static void *client_thread(void *arg) {
       char h[256];
       int hl = snprintf(h, sizeof h,
         "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\n"
-        "Content-Length: 0\r\nConnection: close\r\n\r\n", size);
-      if (hl > 0 && (size_t)hl < sizeof h) send_all_ex(c, h, (size_t)hl, &s->stop, 10);
+        "Content-Length: 0\r\nConnection: %s\r\n\r\n", size, reqKeep ? "keep-alive" : "close");
+      int ok = hl > 0 && (size_t)hl < sizeof h && send_all_ex(c, h, (size_t)hl, &s->stop, 10);
       sess_drop(s);
+      if (ok && reqKeep) continue;
       break;
     }
 
-    /* Multipart range response (RFC 7233 — accelerates seekprev batches straight from cache or 1-RTT passthrough) */
+    /* Multipart range response (RFC 7233 — accelerates seekprev batches from cache or gated 1-RTT passthrough) */
     if (nRaw >= 2 && nParts >= 1) {
       nParts = coalesce_parts(parts, nParts, VC_MP_MERGE_GAP);
 
-      /* Guard against pathological multipart spans (e.g. bytes=0-, 0-) and signed overflow */
       long long spanSum = 0;
       int spanBad = 0;
       for (int i = 0; i < nParts; i++) {
@@ -1798,17 +2164,35 @@ static void *client_thread(void *arg) {
         break;
       }
 
-      /* Count how many coalesced parts are missing from disk cache */
       int nUncached = 0;
       pthread_mutex_lock(&s->mu);
       for (int i = 0; i < nParts; i++) {
         long long av = rg_avail_at(s, parts[i].a);
         if (av <= parts[i].b) nUncached++;
       }
+      multiOk = s->multiOk;
       pthread_mutex_unlock(&s->mu);
 
-      /* If > 4 parts are uncached, forward in 1 single upstream RTT instead of serializing 20 RTTs */
-      if (nUncached > 4 && rangeOk == 1) {
+      if (nUncached > 0 && rangeOk == 0) {
+        send_http_err(c, 501);
+        sess_drop(s);
+        break;
+      }
+
+      /* If upstream already proved multipart-incapable, return 501 when uncached so seekprev stays on single-range */
+      if (nUncached > 0 && multiOk == 0) {
+        send_http_err(c, 501);
+        sess_drop(s);
+        break;
+      }
+
+      /* Forward 1-RTT upstream multipart when >4 parts uncached OR on first uncached probe (multiOk == -1) */
+      if (nUncached > 0 && (nUncached > 4 || multiOk < 0) && rangeOk == 1) {
+        if (!probe_gate_enter(s, c, parts[0].a, spanSum, 0)) {
+          send_http_err(c, 503);
+          sess_drop(s);
+          break;
+        }
         char mrg[1600];
         int mo = snprintf(mrg, sizeof mrg, "Range: bytes=");
         int rgOk = mo > 0 && (size_t)mo < sizeof mrg;
@@ -1826,30 +2210,38 @@ static void *client_thread(void *arg) {
           MpCtx mu;
           memset(&mu, 0, sizeof mu);
           mu.s = s; mu.sock = c; mu.reqKeep = reqKeep;
-          if (np) net_pipe_run(np, url, mrg, 0, mp_hdr, mp_body, &mu, 15, 8000);
+          int mrc = np ? net_pipe_run(np, url, mrg, 0, mp_hdr, mp_body, &mu, 12, 8000) : 0;
           probe_put(s, np);
+          probe_gate_leave(s);
           if (!mu.hdrSent) {
-            if (mu.notMulti) send_http_err(c, 501); /* cleanly signals NR_NORANGE to net_range_multi */
-            else if (mu.hopStatus == 429 || mu.hopStatus == 503 || mu.hopStatus == 403 || mu.hopStatus == 404)
+            if (mu.notMulti || (multiOk < 0 && mrc == 0 && mu.hopStatus == 0)) {
+              pthread_mutex_lock(&s->mu);
+              s->multiOk = 0;
+              pthread_mutex_unlock(&s->mu);
+              send_http_err(c, 501);
+            } else if (mu.hopStatus == 429 || mu.hopStatus == 503 || mu.hopStatus == 403 || mu.hopStatus == 404) {
               send_http_err(c, mu.hopStatus);
-            else send_http_err(c, 502);
+            } else {
+              send_http_err(c, 502);
+            }
             sess_drop(s);
             break;
           }
-          int ok = !mu.failed;
-          int keepNext = ok && mu.keepOut;
+          int fullBody = (mrc == 206 && !mu.failed && (mu.hopLen < 0 || mu.sentBytes == mu.hopLen));
+          if (fullBody) {
+            pthread_mutex_lock(&s->mu);
+            s->multiOk = 1;
+            pthread_mutex_unlock(&s->mu);
+          }
+          int keepNext = fullBody && mu.keepOut;
           sess_drop(s);
           if (keepNext) continue;
           break;
         }
+        probe_gate_leave(s);
       }
 
-      if (nUncached > 0 && rangeOk == 0) {
-        send_http_err(c, 501);
-        sess_drop(s);
-        break;
-      }
-
+      /* Local synthesis: all cached (nUncached == 0) or confirmed-multipart small uncached batch (1..4) */
       static const char *BND = "vc_mp_7a9c3e1b";
       char ph[VC_MAX_PARTS][320];
       int phLen[VC_MAX_PARTS];
@@ -1876,7 +2268,7 @@ static void *client_thread(void *arg) {
       NetPipe *np = NULL;
       for (int i = 0; i < nParts && ok; i++) {
         ok = send_all_ex(c, ph[i], (size_t)phLen[i], &s->stop, 10)
-          && serve_probe_span(s, c, &np, url, bhdr, parts[i].a, parts[i].b, buf, NULL, 0, NULL, NULL)
+          && serve_probe_span(s, c, &np, url, bhdr, parts[i].a, parts[i].b, buf, NULL, 0, NULL, NULL, 15, 0)
           && send_all_ex(c, "\r\n", 2, &s->stop, 10);
       }
       if (ok) ok = send_all_ex(c, tail, (size_t)tailLen, &s->stop, 10);
@@ -1890,11 +2282,32 @@ static void *client_thread(void *arg) {
     long long endPos = nParts == 1 ? parts[0].b : size - 1;
     long long spanLen = endPos - from + 1;
     int hasRange = nParts == 1;
-    /* Explicitly bounded Range: bytes=A-B or suffix bytes=-N (up to 64 MB for Cues/moov/CJK fonts):
-       probe fast-lane that NEVER overwrites playPos or hijacks stream_worker.
-       Open-ended Range: bytes=A- (even on small files <= 4 MB or near EOF) is main playback. */
-    int isProbe = hasRange && (!rawRg[0].openEnd || rawRg[0].suffix) && spanLen <= VC_PROBE_MAX_B;
-    int keepThis = isProbe && reqKeep;
+
+    /* Explicitly bounded ranges (bytes=A-B or bytes=-N <= 64 MB) OR open-ended tail metadata reads (MKV Cues /
+       MP4 moov at EOF while playback is earlier) take the non-disruptive probe fast-lane without pivoting stream_worker! */
+    int isBoundedProbe = hasRange && (!rawRg[0].openEnd || rawRg[0].suffix) && spanLen <= VC_PROBE_MAX_B;
+    int isTailProbe = hasRange && rawRg[0].openEnd && from > 0 && spanLen <= VC_KEEP_END
+                   && size > 2 * VC_KEEP_END && playPosSnap + 2 * VC_KEEP_END < from;
+    int isProbe = isBoundedProbe || isTailProbe;
+    int keepThis = isBoundedProbe && reqKeep;
+
+    /* Non-Range servers: advertise 200 OK on byte 0 so libVLC knows can_seek == false; 501 on uncached non-zero seek */
+    if (rangeOk == 0 && !isBoundedProbe) {
+      if (from > 0) {
+        pthread_mutex_lock(&s->mu);
+        long long av = rg_avail_at(s, from);
+        pthread_mutex_unlock(&s->mu);
+        if (av <= from) {
+          send_http_err(c, 501);
+          sess_drop(s);
+          break;
+        }
+      } else {
+        hasRange = 0;
+        isProbe = 0;
+        keepThis = 0;
+      }
+    }
 
     char h[512];
     int hl;
@@ -1910,12 +2323,12 @@ static void *client_thread(void *arg) {
     }
     if (hl <= 0 || (size_t)hl >= sizeof h) { send_http_err(c, 502); sess_drop(s); break; }
 
-    /* Single bounded probe (net_size, mkv_open, mkvsubs, asssubs, seekprev):
-       Deferred 206 header commit so real upstream errors (429/503/403/404/501) propagate verbatim! */
+    /* Single bounded probe OR open-ended tail metadata probe (deferred 206 header commit propagates real upstream errors) */
     if (isProbe) {
       NetPipe *np = NULL;
       int hdrSent = 0, upStatus = 0;
-      int ok = serve_probe_span(s, c, &np, url, bhdr, from, endPos, buf, h, (size_t)hl, &hdrSent, &upStatus);
+      int ok = serve_probe_span(s, c, &np, url, bhdr, from, endPos, buf, h, (size_t)hl, &hdrSent, &upStatus,
+                                isTailProbe ? 0 : 15, isTailProbe ? 1 : 0);
       probe_put(s, np);
       if (!ok && !hdrSent) {
         int st = (upStatus == 403 || upStatus == 404 || upStatus == 429 || upStatus == 501 || upStatus == 503) ? upStatus : 502;
@@ -1928,10 +2341,19 @@ static void *client_thread(void *arg) {
       break;
     }
 
-    /* Main playback stream: fail fast BEFORE committing 206 headers if upstream already failed hard */
+    /* Main playback stream: fail fast BEFORE committing 206 headers ONLY if permanently dead & uncached.
+       If stream_worker was merely in transient backoff, wake it immediately on reconnect! */
     pthread_mutex_lock(&s->mu);
-    int preErr = s->prodErr >= 4 && rg_avail_at(s, from) <= from;
-    unsigned myCid = ++s->clientSeq;
+    int preErr = s->permDead && rg_avail_at(s, from) <= from;
+    unsigned myCid = 0;
+    if (!preErr) {
+      myCid = ++s->clientSeq;
+      lead_add(s, myCid);
+      if (s->prodErr >= VC_MAX_PROD_ERR) {
+        s->prodErr = 0;
+        pthread_cond_broadcast(&s->cv);
+      }
+    }
     pthread_mutex_unlock(&s->mu);
     if (preErr) {
       send_http_err(c, 502);
@@ -1939,25 +2361,36 @@ static void *client_thread(void *arg) {
       break;
     }
 
-    if (!send_all_ex(c, h, (size_t)hl, &s->stop, 10)) { sess_drop(s); break; }
+    if (!send_all_ex(c, h, (size_t)hl, &s->stop, 10)) {
+      pthread_mutex_lock(&s->mu);
+      lead_remove(s, myCid);
+      pthread_cond_broadcast(&s->cv);
+      pthread_mutex_unlock(&s->mu);
+      sess_drop(s);
+      break;
+    }
 
     /* Pure consumer of disk cache + single-producer coordination */
     long long pos = from;
     int waitCounted = 0;
+    NetPipe *passNp = NULL;
     while (pos <= endPos && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
       long long avail = -1;
       ssize_t r = read_cached_chunk(s, pos, endPos - pos + 1, buf, &avail, NULL);
       if (r > 0) {
         pthread_mutex_lock(&s->mu);
         if (waitCounted) { __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED); waitCounted = 0; }
-        s->playPos = pos;
-        if (s->wantPos >= 0 && (s->wantOwner == myCid || s->wantPos <= pos)) s->wantPos = -1;
-        /* Wake producer when playback nears the end of a cached stretch */
-        if (!s->prodActive && !s->complete && avail > pos && (avail - pos) <= VC_MOBILE_LOW)
+        if (myCid == s->leadCid) {
+          s->playPos = pos;
+          if (s->wantPos >= 0 && s->wantOwner == myCid && s->wantPos <= pos) s->wantPos = -1;
+        }
+        /* Wake producer when playback nears end of cached stretch (never spin while pausedDisk/backoff/off) */
+        if (!s->prodActive && !s->complete && !s->pausedDisk && !s->permDead && vcache_mode() > 0
+            && s->backoffUntil <= mono_s() && avail > pos && (avail - pos) <= VC_MOBILE_LOW) {
           pthread_cond_broadcast(&s->cv);
+        }
         pthread_mutex_unlock(&s->mu);
 
-        /* Paused player stays alive across 2 s SO_SNDTIMEO; exits promptly on s->stop or peer close */
         if (!send_all_ex(c, buf, (size_t)r, &s->stop, 0)) break;
         pos += r;
         continue;
@@ -1970,73 +2403,103 @@ static void *client_thread(void *arg) {
 
       if (sock_closed(c)) {
         if (waitCounted) { __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED); waitCounted = 0; }
-        if (s->wantOwner == myCid) s->wantPos = -1;
         pthread_mutex_unlock(&s->mu);
         break;
       }
 
-      /* Disk full / cache turned off: fall back to direct kept-alive passthrough seamlessly */
+      /* Disk full / cache turned off: stream a bounded 4 MB passthrough chunk (survives infinite pause,
+         retries transient drops, updates playPos, and re-enters disk cache seamlessly if caching resumes!) */
       if (s->pausedDisk || vcache_mode() <= 0) {
         if (waitCounted) { __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED); waitCounted = 0; }
         if (s->wantOwner == myCid) s->wantPos = -1;
+        if (myCid == s->leadCid) s->playPos = pos;
         int rok = s->rangeOk;
+        long long nextC = rg_next_cached(s, pos);
         pthread_mutex_unlock(&s->mu);
         if (rok == 0 && pos > 0) break;
-        NetPipe *np = probe_take(s);
-        if (!np) break;
-        while (pos <= endPos && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) && !sock_closed(c)) {
+
+        long long chunkEnd = (rok == 0) ? endPos : (pos + 4 * VC_MB - 1);
+        if (chunkEnd > endPos) chunkEnd = endPos;
+        if (rok != 0 && nextC > pos && nextC - 1 < chunkEnd) chunkEnd = nextC - 1;
+        if (!passNp) passNp = probe_take(s);
+        if (!passNp) break;
+
+        int tries = 0, sockDead = 0;
+        while (pos <= chunkEnd && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) && !sock_closed(c)) {
           char phdr[700];
-          build_hdrs(phdr, sizeof phdr, bhdr, pos, endPos);
+          build_hdrs(phdr, sizeof phdr, bhdr, pos, chunkEnd);
           ProbeCtx pu;
           memset(&pu, 0, sizeof pu);
-          pu.s = s; pu.sock = c; pu.reqFrom = pos; pu.reqTo = endPos; pu.curPos = pos;
-          net_pipe_run(np, url, phdr, 0, probe_hdr, probe_body, &pu, 30, 10000);
-          if (pu.failed || pu.curPos <= pos) break;
-          pos = pu.curPos;
+          pu.s = s; pu.sock = c; pu.reqFrom = pos; pu.reqTo = chunkEnd; pu.curPos = pos;
+          pu.maxWaitSec = 0; /* indefinite wait during paused playback */
+          net_pipe_run(passNp, url, phdr, 0, probe_hdr, probe_body, &pu, 15, 10000);
+          if (pu.sockErr) { sockDead = 1; break; }
+          if (pu.curPos > pos) {
+            pos = pu.curPos;
+            tries = 0;
+            pthread_mutex_lock(&s->mu);
+            if (myCid == s->leadCid) s->playPos = pos;
+            pthread_mutex_unlock(&s->mu);
+            continue;
+          }
+          if (++tries >= 4) { sockDead = 1; break; }
+          net_pipe_fresh(passNp);
+          usleep((useconds_t)(300000 * tries));
         }
-        probe_put(s, np);
-        break;
+        if (sockDead) break;
+        continue;
       }
 
-      if (s->prodErr >= 4) {
+      if (s->permDead || s->prodErr >= VC_MAX_PROD_ERR) {
         if (waitCounted) { __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED); waitCounted = 0; }
-        if (s->wantOwner == myCid) s->wantPos = -1;
         pthread_mutex_unlock(&s->mu);
         break;
       }
 
       if (!waitCounted) { __atomic_add_fetch(&s->waiters, 1, __ATOMIC_RELAXED); waitCounted = 1; }
 
-      /* Only newest connection (myCid >= wantOwner) can pivot stream_worker — eliminates seekGen ping-pong */
-      int canLead = (s->wantPos < 0 || myCid >= s->wantOwner);
+      /* ONLY the newest active main connection (myCid == leadCid) may drive playPos / wantPos / seekGen */
+      int canLead = (myCid == s->leadCid);
       if (canLead) {
         s->playPos = pos;
-        int chasing = s->prodActive && s->prodPos >= 0 && pos >= s->prodPos && (pos - s->prodPos) <= VC_CHASE_B;
+        long long chaseDist = s->rateBps > 0 ? (long long)(s->rateBps * 0.4) : VC_CHASE_B;
+        if (chaseDist < 256 * 1024) chaseDist = 256 * 1024;
+        if (chaseDist > VC_CHASE_B) chaseDist = VC_CHASE_B;
+
+        int chasing = s->prodActive && s->prodPos >= 0 && pos >= s->prodPos
+                   && pos < s->prodEnd && (pos - s->prodPos) <= chaseDist;
         if (s->rangeOk == 1 && !chasing) {
-          int alreadyTargeting = s->wantPos >= 0 && pos >= s->wantPos && (pos - s->wantPos) <= VC_CHASE_B;
+          int prodOnTarget = !s->prodActive
+            || (s->prodPos >= 0 && s->wantPos >= s->prodPos && s->wantPos < s->prodEnd
+                && (s->wantPos - s->prodPos) <= chaseDist);
+          int alreadyTargeting = s->wantPos >= 0 && pos >= s->wantPos && (pos - s->wantPos) <= chaseDist && prodOnTarget;
           if (!alreadyTargeting) {
             s->wantPos = pos;
             s->wantOwner = myCid;
-            if (s->prodActive) __atomic_add_fetch(&s->seekGen, 1, __ATOMIC_RELEASE);
+            s->backoffUntil = 0;
+            /* Unconditionally bump seekGen even when prodActive == 0 (eliminates unlocked-window livelock!) */
+            __atomic_add_fetch(&s->seekGen, 1, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&s->cv);
-          } else if (!s->prodActive) {
+          } else if (!s->prodActive && s->backoffUntil <= mono_s()) {
             s->wantOwner = myCid;
             pthread_cond_broadcast(&s->cv);
           }
-        } else if (!s->prodActive) {
+        } else if (!s->prodActive && s->backoffUntil <= mono_s()) {
           s->wantPos = pos;
           s->wantOwner = myCid;
           pthread_cond_broadcast(&s->cv);
         }
       }
 
-      cond_wait_ms(&s->cv, &s->mu, 250);
+      cond_wait_ms(&s->cv, &s->mu, 80); /* 80 ms poll catches closed aborted scrubs promptly */
       pthread_mutex_unlock(&s->mu);
     }
 
+    probe_put(s, passNp);
     if (waitCounted) __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&s->mu);
-    if (s->wantOwner == myCid) s->wantPos = -1;
+    lead_remove(s, myCid);
+    pthread_cond_broadcast(&s->cv);
     pthread_mutex_unlock(&s->mu);
     sess_drop(s);
     break;
@@ -2051,19 +2514,16 @@ done:
 
 static void *accept_thread(void *arg) {
   int s = (int)(intptr_t)arg;
-  plat_thread_background(4);
   for (;;) {
     int c = accept(s, NULL, NULL);
     if (c < 0) {
       int e = errno;
-      if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED || e == EMFILE || e == ENFILE) {
-        usleep(100000);
-        continue;
-      }
+      if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED) continue;
+      if (e == EMFILE || e == ENFILE) { usleep(100000); continue; }
       pthread_mutex_lock(&gMu);
       if (gSock == s) { gSock = -1; gPort = 0; }
       pthread_mutex_unlock(&gMu);
-      close(s); /* sole closer of s once accept_thread owns it */
+      close(s);
       return NULL;
     }
 #ifdef FD_CLOEXEC
@@ -2071,6 +2531,12 @@ static void *accept_thread(void *arg) {
 #endif
     if (__atomic_add_fetch(&gClients, 1, __ATOMIC_RELAXED) > VC_MAX_CLIENTS) {
       __atomic_sub_fetch(&gClients, 1, __ATOMIC_RELAXED);
+      static const char busy[] =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      char drain[512];
+      (void)recv(c, drain, sizeof drain, MSG_DONTWAIT);
+      (void)send(c, busy, sizeof busy - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+      shutdown(c, SHUT_WR);
       close(c);
       continue;
     }
@@ -2102,7 +2568,7 @@ static int srv_start(int *portOut) {
   a.sin_port = 0;
   socklen_t al = sizeof a;
   if (bind(s0, (struct sockaddr *)&a, sizeof a) != 0
-      || listen(s0, 32) != 0
+      || listen(s0, 64) != 0
       || getsockname(s0, (struct sockaddr *)&a, &al) != 0) {
     close(s0);
     pthread_mutex_unlock(&gMu);
@@ -2139,7 +2605,7 @@ static void *sweep_thread(void *arg) {
   char p[1400];
   while ((e = readdir(d))) {
     if (e->d_name[0] == '.') continue;
-    if (!strncmp(e->d_name, myPref, prefLen)) continue; /* never touch this process's live temp files */
+    if (!strncmp(e->d_name, myPref, prefLen)) continue;
     int n = snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
     if (n > 0 && (size_t)n < sizeof p) unlink(p);
   }
@@ -2156,6 +2622,45 @@ void vcache_init(void) {
   if (pthread_create(&t, NULL, sweep_thread, NULL) == 0) pthread_detach(t);
 }
 
+void vcache_on_network_change(int online, int onWifi) {
+  int prevOnline = __atomic_exchange_n(&gOnline, online ? 1 : 0, __ATOMIC_ACQ_REL);
+  int prevWifi = __atomic_load_n(&gOnWifi, __ATOMIC_ACQUIRE);
+  __atomic_store_n(&gNetPushed, 1, __ATOMIC_RELEASE);
+  /* Brief offline roams (online == 0) must NOT flip gOnWifi -> 0 and trigger cellular gating */
+  if (online) __atomic_store_n(&gOnWifi, onWifi ? 1 : 0, __ATOMIC_RELEASE);
+
+  int changed = (online && !prevOnline) || (online && (onWifi ? 1 : 0) != prevWifi);
+  if (!changed) return;
+
+  pthread_mutex_lock(&gMu);
+  VcSess *s = gCur;
+  if (s && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    pthread_mutex_lock(&s->mu);
+    s->prodErr = 0;
+    s->backoffUntil = 0;
+    s->retryAfterUntil = 0;
+    s->netFresh = 1;
+    if (s->prodActive) __atomic_add_fetch(&s->seekGen, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+  }
+  pthread_mutex_unlock(&gMu);
+}
+
+void vcache_set_background(int pausedBg) {
+  int v = pausedBg ? 1 : 0;
+  if (__atomic_exchange_n(&gBgPaused, v, __ATOMIC_ACQ_REL) == v) return;
+  pthread_mutex_lock(&gMu);
+  VcSess *s = gCur;
+  if (s && !__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    pthread_mutex_lock(&s->mu);
+    if (!v) { s->prodErr = 0; s->backoffUntil = 0; }
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mu);
+  }
+  pthread_mutex_unlock(&gMu);
+}
+
 static long long compute_budget(const char *dir, int mode, long long extraAvailBytes) {
   if (mode <= 0) return 0;
   long long freeMb = free_mb_at(dir);
@@ -2165,6 +2670,9 @@ static long long compute_budget(const char *dir, int mode, long long extraAvailB
   long long availMb = freeMb > res ? freeMb - res : 0;
   if (availMb < 128) return 0;
   long long capMb = mode == 1 ? 2048LL : mode == 2 ? 4096LL : 16384LL;
+#ifdef VCACHE_TEST
+  if (gTestBudgetMb > 0 && gTestBudgetMb < capMb) capMb = gTestBudgetMb;
+#endif
   if (availMb < capMb) capMb = availMb;
   return capMb * VC_MB;
 }
@@ -2193,8 +2701,9 @@ void vcache_settings_changed(void) {
       pthread_mutex_lock(&s->mu);
       s->budget = bud;
       s->pausedDisk = (mode <= 0) ? 1 : 0;
+      s->evictResetGen++;
       if (mode <= 0 || bud < oldBud || metered) {
-        __atomic_add_fetch(&s->seekGen, 1, __ATOMIC_RELEASE); /* abort over-budget / disabled stretch at once */
+        __atomic_add_fetch(&s->seekGen, 1, __ATOMIC_RELEASE);
       }
       pthread_cond_broadcast(&s->cv);
       pthread_mutex_unlock(&s->mu);
@@ -2228,8 +2737,7 @@ void vcache_close(void) {
 
 void vcache_shutdown(void) {
   vcache_close();
-  /* Give worker/client threads a brief window to close the unlinked fd cleanly before exit */
-  for (int i = 0; i < 25; i++) {
+  for (int i = 0; i < 40; i++) {
     pthread_mutex_lock(&gMu);
     int left = gActiveSess;
     pthread_mutex_unlock(&gMu);
@@ -2251,6 +2759,8 @@ static void url_safe_name(const char *url, char *out, size_t cap) {
     if (isalnum(ch) || ch == '.' || ch == '_' || ch == '-') out[o++] = (char)ch;
   }
   out[o] = 0;
+  /* Reject leading dot (".", "..", hidden dot-segments normalized by RFC 3986 clients -> 404) */
+  if (out[0] == '.') out[0] = 0;
 }
 
 int vcache_open(const char *url, const char *reqHdrs, long long knownSize, char *outUrl, int cap) {
@@ -2288,7 +2798,6 @@ int vcache_open(const char *url, const char *reqHdrs, long long knownSize, char 
   if (sid == 0) sid = gNextId++;
   pthread_mutex_unlock(&gMu);
 
-  /* Validate formatted outUrl fits before allocating fd/threads */
   char fname[104], tmpOut[256];
   url_safe_name(url, fname, sizeof fname);
   int outLen = fname[0]
@@ -2306,9 +2815,11 @@ int vcache_open(const char *url, const char *reqHdrs, long long knownSize, char 
   s->id = sid;
   s->fd = -1;
   s->rangeOk = -1;
+  s->multiOk = -1;
   s->wantPos = -1;
   s->prodPos = -1;
-  s->size = knownSize > 0 ? knownSize : 0;
+  s->prodEnd = -1;
+  s->size = (knownSize > 0 && knownSize <= VC_MAX_FILE_SIZE) ? knownSize : 0;
   s->budget = budget;
   memcpy(s->url, url, strlen(url) + 1);
   if (reqHdrs) memcpy(s->hdrs, reqHdrs, strlen(reqHdrs) + 1);
@@ -2333,11 +2844,10 @@ int vcache_open(const char *url, const char *reqHdrs, long long knownSize, char 
     free(s);
     return 0;
   }
-  /* Unlink immediately: kernel guarantees full disk reclamation even on SIGKILL / crash */
   unlink(path);
-  int canP = probe_punch(s->fd);
-  s->canPunch = canP;
-  s->refs = 2; /* 1 for gCur + 1 for stream_worker (assigned BEFORE publishing gCur) */
+  int cachedPunch = __atomic_load_n(&gCanPunchCache, __ATOMIC_ACQUIRE);
+  s->canPunch = cachedPunch >= 0 ? cachedPunch : 0; /* stream_worker probes once off UI thread if < 0 */
+  s->refs = 2; /* 1 for gCur + 1 for stream_worker */
 
   pthread_mutex_lock(&gMu);
   gActiveSess++;
@@ -2348,14 +2858,14 @@ int vcache_open(const char *url, const char *reqHdrs, long long knownSize, char 
   if (pthread_create(&prod, NULL, stream_worker, s) == 0) {
     pthread_detach(prod);
   } else {
-    sess_drop(s); /* drop stream_worker ref */
+    sess_drop(s);
     vcache_close();
     return 0;
   }
 
   memcpy(outUrl, tmpOut, (size_t)outLen + 1);
-  fprintf(stderr, "[vcache] ready on 127.0.0.1:%d/v/%u (mode %d, budget %lld MB, hole-punch %d)\n",
-    port, sid, mode, budget / VC_MB, canP);
+  fprintf(stderr, "[vcache] ready on 127.0.0.1:%d/v/%u (mode %d, budget %lld MB)\n",
+    port, sid, mode, budget / VC_MB);
   return 1;
 }
 
@@ -2369,7 +2879,6 @@ int vcache_active(void) {
 int vcache_stats(VcacheStats *out) {
   if (!out) return 0;
   memset(out, 0, sizeof *out);
-  vc_refresh_main_state(0);
   pthread_mutex_lock(&gMu);
   VcSess *s = gCur;
   if (!s || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
@@ -2385,14 +2894,23 @@ int vcache_stats(VcacheStats *out) {
   out->pausedMobile = s->pausedMobile;
   if (s->size > 0) {
     int n = 0;
-    long long minSpan = 512 * 1024;
+    long long minSpan = VC_MB;
+    long long mergeGap = 256 * 1024; /* never visually bridge multi-MB uncached holes */
+    long long lastEndB = -1;
     for (int i = 0; i < s->nrg && n < 32; i++) {
       long long len = s->rg[i].b - s->rg[i].a;
       if (len < minSpan && s->rg[i].b < s->size) continue;
       float f0 = (float)((double)s->rg[i].a / (double)s->size);
       float f1 = (float)((double)s->rg[i].b / (double)s->size);
-      if (n > 0 && f0 - out->rg[n - 1][1] < 0.004f) out->rg[n - 1][1] = f1;
-      else { out->rg[n][0] = f0; out->rg[n][1] = f1; n++; }
+      if (n > 0 && lastEndB >= 0 && s->rg[i].a - lastEndB <= mergeGap) {
+        out->rg[n - 1][1] = f1;
+        lastEndB = s->rg[i].b;
+      } else {
+        out->rg[n][0] = f0;
+        out->rg[n][1] = f1;
+        lastEndB = s->rg[i].b;
+        n++;
+      }
     }
     out->nrg = n;
   }
@@ -2401,8 +2919,28 @@ int vcache_stats(VcacheStats *out) {
   return 1;
 }
 
+int vcache_has_range(long long off, long long minBytes) {
+  if (off < 0) return 0;
+  if (minBytes < 1) minBytes = 1;
+  pthread_mutex_lock(&gMu);
+  VcSess *s = gCur;
+  if (!s || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    pthread_mutex_unlock(&gMu);
+    return 0;
+  }
+  pthread_mutex_lock(&s->mu);
+  int hit = 0;
+  if (s->size > 0 && off < s->size) {
+    long long avail = rg_avail_at(s, off);
+    if (avail > off && (avail - off >= minBytes || avail >= s->size)) hit = 1;
+  }
+  pthread_mutex_unlock(&s->mu);
+  pthread_mutex_unlock(&gMu);
+  return hit;
+}
+
 int vcache_has_frac(double frac) {
-  if (!(frac >= 0.0 && frac <= 1.0)) return 0; /* rejects NaN and out-of-range */
+  if (!(frac >= 0.0 && frac <= 1.0)) return 0;
   pthread_mutex_lock(&gMu);
   VcSess *s = gCur;
   if (!s || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
@@ -2420,4 +2958,49 @@ int vcache_has_frac(double frac) {
   pthread_mutex_unlock(&s->mu);
   pthread_mutex_unlock(&gMu);
   return hit;
+}
+
+long long vcache_ahead_bytes(void) {
+  pthread_mutex_lock(&gMu);
+  VcSess *s = gCur;
+  if (!s || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    pthread_mutex_unlock(&gMu);
+    return -1;
+  }
+  pthread_mutex_lock(&s->mu);
+  if (s->pausedDisk || vcache_mode() <= 0) {
+    pthread_mutex_unlock(&s->mu);
+    pthread_mutex_unlock(&gMu);
+    return -1; /* passthrough mode: report unknown so callers fall back to libVLC buffer state */
+  }
+  long long ahead = 0;
+  if (s->size > 0) {
+    if (s->complete) {
+      ahead = s->size > s->playPos ? s->size - s->playPos : 0;
+    } else {
+      long long av = rg_avail_at(s, s->playPos);
+      if (av > s->playPos) ahead = av - s->playPos;
+    }
+  }
+  pthread_mutex_unlock(&s->mu);
+  pthread_mutex_unlock(&gMu);
+  return ahead;
+}
+
+int vcache_starving(void) {
+  pthread_mutex_lock(&gMu);
+  VcSess *s = gCur;
+  if (!s || __atomic_load_n(&s->stop, __ATOMIC_ACQUIRE)) {
+    pthread_mutex_unlock(&gMu);
+    return 0;
+  }
+  pthread_mutex_lock(&s->mu);
+  double now = mono_s();
+  int st = __atomic_load_n(&s->waiters, __ATOMIC_RELAXED) > 0
+        || s->prodErr > 0
+        || s->backoffUntil > now
+        || s->retryAfterUntil > now;
+  pthread_mutex_unlock(&s->mu);
+  pthread_mutex_unlock(&gMu);
+  return st;
 }

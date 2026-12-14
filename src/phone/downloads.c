@@ -1,3 +1,6 @@
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64 /* 32-bit Android (armeabi-v7a): 64-bit stat/fseeko past 2 GB */
+#endif
 #include <stdint.h>
 /* Downloads: a film or an episode kept on the phone to play without a connection. Chosen as Play chooses (the best
    fit at once when that is on, else from its streams), fetched one at a time on a worker into the app's own folder,
@@ -11,6 +14,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <strings.h>
+_Static_assert(sizeof(off_t) == 8, "downloads requires 64-bit off_t for >2 GB media");
 #include "phone/phone.h"
 #include "core/store.h"
 #include "core/net.h"
@@ -37,7 +41,9 @@ static void q_push(int i); static void q_next(void);
 /* lanes: as many files at once as the settings say (torrents and links together); each lane its worker, and for a
    torrent its engine address. W, TD, tdUrl... below are the lane being looked at (cl) */
 #define NL 6
-typedef struct { volatile int busy, stop, done, status; volatile long long got, total; int idx; char url[SB_URL_MAX], file[600]; long long from, to; FILE *wf; int hop206; } Wk;
+typedef struct { volatile int busy, stop, done, status; long long got, total; int idx; char url[SB_URL_MAX], file[600]; long long from, to; FILE *wf; int hop206; } Wk;
+static inline long long wk_got(const Wk *w) { return __atomic_load_n(&w->got, __ATOMIC_ACQUIRE); }
+static inline long long wk_total(const Wk *w) { return __atomic_load_n(&w->total, __ATOMIC_ACQUIRE); }
 static Wk WK[NL]; static int cl;
 #define W (WK[cl])
 static double savedAt;
@@ -56,7 +62,7 @@ static void rg_add(Dl *d, long long a, long long b);
 static void save(void) {
   cJSON *a = cJSON_CreateArray();
   for (int i = 0; i < nd; i++) { Dl kept = D[i]; Dl *d = &kept; cJSON *o = cJSON_CreateObject(); /* (a copy: the parts in progress saved with it, the download itself untouched) */
-    for (int k = 0; k < NL; k++) if (WK[k].busy && WK[k].idx == i && WK[k].to >= 0 && WK[k].got > 0) { long long a = WK[k].from, b = WK[k].from + WK[k].got; if (b > WK[k].to + 1) b = WK[k].to + 1; rg_add(d, a, b); d->got = rg_cov(d); } /* the part a lane is fetching: what is already on disk (written unbuffered) counts after a restart too */
+    for (int k = 0; k < NL; k++) if (WK[k].busy && WK[k].idx == i && WK[k].to >= 0) { long long wg = wk_got(&WK[k]); if (wg > 0) { long long a = WK[k].from, b = WK[k].from + wg; if (b > WK[k].to + 1) b = WK[k].to + 1; rg_add(d, a, b); d->got = rg_cov(d); } } /* the part a lane is fetching: what is already on disk (written unbuffered) counts after a restart too */
     cJSON_AddStringToObject(o, "id", d->id); cJSON_AddStringToObject(o, "type", d->type); cJSON_AddStringToObject(o, "vid", d->vid); cJSON_AddStringToObject(o, "name", d->name);
     cJSON_AddStringToObject(o, "ep", d->ep); cJSON_AddStringToObject(o, "group", d->group); cJSON_AddStringToObject(o, "gid", d->gid); cJSON_AddStringToObject(o, "poster", d->poster); cJSON_AddStringToObject(o, "bg", d->bg); cJSON_AddStringToObject(o, "url", d->url); cJSON_AddStringToObject(o, "file", d->file);
     cJSON_AddStringToObject(o, "info", d->info); cJSON_AddNumberToObject(o, "seq", d->seq); cJSON_AddNumberToObject(o, "wifi", d->wifi == 2 ? 1 : d->wifi); cJSON_AddNumberToObject(o, "size", (double)d->size); cJSON_AddNumberToObject(o, "got", (double)d->got); if (d->nrg) { cJSON *r = cJSON_AddArrayToObject(o, "rg"); for (int k = 0; k < d->nrg; k++) { cJSON *p2 = cJSON_CreateArray(); cJSON_AddItemToArray(p2, cJSON_CreateNumber((double)d->rg[k][0])); cJSON_AddItemToArray(p2, cJSON_CreateNumber((double)d->rg[k][1])); cJSON_AddItemToArray(r, p2); } } cJSON_AddNumberToObject(o, "state", d->state == DL_RUNNING ? DL_QUEUED : d->state);
@@ -92,16 +98,16 @@ static int rg_gap(const Dl *d, long long *gs, long long *ge) { long long p = 0; 
 /* ---- the worker: one file at a time, from where it stopped ---- */
 static void on_hdr(const char *line, void *ud) { Wk *w = ud;
   if (!strncmp(line, "HTTP/", 5)) { const char *sp = strchr(line, ' '); w->hop206 = sp && atoi(sp + 1) == 206; return; }
-  if (!strncasecmp(line, "Content-Range:", 14)) { const char *sl = strrchr(line, '/'); if (sl && sl[1] != '*') w->total = atoll(sl + 1); }
-  else if (!strncasecmp(line, "Content-Length:", 15) && !w->hop206) w->total = atoll(line + 15); }
+  if (!strncasecmp(line, "Content-Range:", 14)) { const char *sl = strrchr(line, '/'); if (sl && sl[1] != '*') __atomic_store_n(&w->total, atoll(sl + 1), __ATOMIC_RELEASE); }
+  else if (!strncasecmp(line, "Content-Length:", 15) && !w->hop206) __atomic_store_n(&w->total, atoll(line + 15), __ATOMIC_RELEASE); }
 static int on_body(const unsigned char *p, size_t n, void *ud) { Wk *w = ud; if (w->stop) return 0; if (!p || !n) return 1;
-  if (w->to >= 0) { if (!w->hop206) { w->status = -3; return 0; } if (fwrite(p, 1, n, w->wf) != n) { w->status = -2; return 0; } w->got += (long long)n; return 1; } /* (a part: written where it goes; a server that sends it all is no good here) */
-  if (!w->hop206 && w->got > 0) { fflush(w->wf); if (ftruncate(fileno(w->wf), 0) == 0) { fseek(w->wf, 0, SEEK_SET); w->got = 0; } w->hop206 = 1; } /* the server sent it whole: start the file over */
-  if (fwrite(p, 1, n, w->wf) != n) { w->status = -2; return 0; } w->got += (long long)n; return 1; }
+  if (w->to >= 0) { if (!w->hop206) { w->status = -3; return 0; } if (fwrite(p, 1, n, w->wf) != n) { w->status = -2; return 0; } __atomic_add_fetch(&w->got, (long long)n, __ATOMIC_RELEASE); return 1; } /* (a part: written where it goes; a server that sends it all is no good here) */
+  if (!w->hop206 && wk_got(w) > 0) { fflush(w->wf); if (ftruncate(fileno(w->wf), 0) == 0) { fseek(w->wf, 0, SEEK_SET); __atomic_store_n(&w->got, 0, __ATOMIC_RELEASE); } w->hop206 = 1; } /* the server sent it whole: start the file over */
+  if (fwrite(p, 1, n, w->wf) != n) { w->status = -2; return 0; } __atomic_add_fetch(&w->got, (long long)n, __ATOMIC_RELEASE); return 1; }
 static void *worker(void *arg) { Wk *w = arg;
-  if (w->to >= 0) { w->hop206 = 0; w->got = 0; w->wf = fopen(w->file, "r+b"); if (!w->wf) w->wf = fopen(w->file, "w+b"); if (w->wf) setvbuf(w->wf, NULL, _IONBF, 0); /* (unbuffered: what it counts is on disk, the player may read it at once) */ if (!w->wf || fseeko(w->wf, w->from, SEEK_SET)) { if (w->wf) fclose(w->wf); w->wf = NULL; w->status = -2; w->done = 1; return NULL; } /* a part of it: from its first byte to its last */
+  if (w->to >= 0) { w->hop206 = 0; __atomic_store_n(&w->got, 0, __ATOMIC_RELEASE); w->wf = fopen(w->file, "r+b"); if (!w->wf) w->wf = fopen(w->file, "w+b"); if (w->wf) setvbuf(w->wf, NULL, _IONBF, 0); /* (unbuffered: what it counts is on disk, the player may read it at once) */ if (!w->wf || fseeko(w->wf, w->from, SEEK_SET)) { if (w->wf) fclose(w->wf); w->wf = NULL; w->status = -2; w->done = 1; return NULL; } /* a part of it: from its first byte to its last */
     char hr[96]; snprintf(hr, sizeof hr, "Range: bytes=%lld-%lld", w->from, w->to); int r = net_pipe_sync(w->url, hr, 0, on_hdr, on_body, w, 30); fclose(w->wf); w->wf = NULL; if (w->status >= 0) w->status = r; w->done = 1; return NULL; }
-  struct stat st; long long have = stat(w->file, &st) == 0 ? (long long)st.st_size : 0; w->got = have; w->hop206 = 0;
+  struct stat st; long long have = stat(w->file, &st) == 0 ? (long long)st.st_size : 0; __atomic_store_n(&w->got, have, __ATOMIC_RELEASE); w->hop206 = 0;
   w->wf = fopen(w->file, have > 0 ? "ab" : "wb"); if (!w->wf) { w->status = -2; w->done = 1; return NULL; } setvbuf(w->wf, NULL, _IONBF, 0);
   char hdr[128] = ""; snprintf(hdr, sizeof hdr, "Range: bytes=%lld-", have); /* always a range, from 0 too: the torrent engine waits for pieces it has not got only when asked for a range (without one it hands back whatever its file holds) */
   int r = net_pipe_sync(w->url, hdr, 0, on_hdr, on_body, w, 30); fclose(w->wf); w->wf = NULL;
@@ -155,8 +161,11 @@ static void td_cb_lane(const char *url, const char *err, uint64_t size) {
   if (!url) { fprintf(stderr, "[dl] torrent %s %s: %s\n", d->id, d->ep, err ? err : "?"); if (++TD.tries < 3) { d->state = DL_QUEUED; td_end(1); } else { d->state = DL_FAILED; td_end(0); toast(err && *err ? err : T("Couldn\xe2\x80\x99t download this torrent"), 2600, NULL); } save(); return; }
   if (size) d->size = (long long)size; fprintf(stderr, "[dl] torrent %s %s: from %s (lane %d)\n", d->id, d->ep, url, cl); snprintf(tdUrl, sizeof tdUrl, "%s", url); snprintf(tdKey, sizeof tdKey, "%s|%s", d->id, d->vid); start_from(i, url); }
 static void td_cb(void *ud, const char *url, const char *err, uint64_t size) { int tok = (int)(intptr_t)ud; for (int k = 0; k < NL; k++) if (TDL[k].on && TDL[k].tok == tok) { int sv = cl; cl = k; td_cb_lane(url, err, size); cl = sv; return; } }
-static volatile double pxAt; static volatile int pxK = -1; static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; } /* pxAt: the player read ahead of the download just now (through the server's slot pxK) */
-static int px_busy(void) { return mono_s() - pxAt < 12; } /* the film reads from a torrent ahead of its download: the engine is the film's while it does */
+static double pxAt; static int pxK = -1; static pthread_mutex_t pxMu = PTHREAD_MUTEX_INITIALIZER;
+static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; } /* pxAt: the player read ahead of the download just now (through the server's slot pxK) */
+static void px_touch(int k) { double now = mono_s(); pthread_mutex_lock(&pxMu); pxAt = now; pxK = k; pthread_mutex_unlock(&pxMu); }
+static void px_clear(void) { pthread_mutex_lock(&pxMu); pxAt = 0; pxK = -1; pthread_mutex_unlock(&pxMu); }
+static int px_busy(void) { pthread_mutex_lock(&pxMu); double a = pxAt; pthread_mutex_unlock(&pxMu); return a > 0 && mono_s() - a < 12; } /* the film reads from a torrent ahead of its download: the engine is the film's while it does */
 static void key_of(int i, char *k2, size_t c) { snprintf(k2, c, "%s|%s", D[i].id, D[i].vid); }
 /* one lane's torrent: the film ahead of it, stepping aside, no peers, a film starting */
 static void td_lane(void) { extern int player_torrent(void);
@@ -271,13 +280,13 @@ static void notify_tick(void) { if (app_now() - notifyAt < 1.0) return; notifyAt
 /* one lane's file: how far, how fast, done or stopped, its next missing part */
 static void lane_tick(void) {
   if (W.busy && W.done && (W.idx < 0 || W.idx >= nd)) { W.busy = 0; if (TD.on && TD.idx < 0) TD.on = 0; fprintf(stderr, "[dl] the worker of a removed download ended\n"); } /* (its download removed meanwhile: nothing else would let it go) */
-  if (W.busy && W.idx >= 0 && W.idx < nd) { Dl *d = &D[W.idx]; int part = W.to >= 0; d->got = part ? rg_cov(d) + W.got : W.got; if (W.total > 0 && !part) d->size = W.total; int tor = TD.on && TD.idx == W.idx;
+  if (W.busy && W.idx >= 0 && W.idx < nd) { Dl *d = &D[W.idx]; int part = W.to >= 0; long long wgot = wk_got(&W), wtot = wk_total(&W); d->got = part ? rg_cov(d) + wgot : wgot; if (wtot > 0 && !part) d->size = wtot; int tor = TD.on && TD.idx == W.idx;
     { static double wt_[NL], sp_[NL]; static long long wg_[NL]; static int wi_[NL] = { -1, -1, -1, -1, -1, -1 }; double t = app_now(); /* how fast: what came into its file, smoothed over a few seconds (a torrent comes in bursts) */
-      if (wi_[cl] != W.idx) { wi_[cl] = W.idx; wt_[cl] = t; wg_[cl] = W.got; sp_[cl] = d->speed > 0 ? (double)d->speed : 0; }
-      else if (t - wt_[cl] >= 0.5) { long long dg = W.got - wg_[cl]; double inst = dg > 0 ? dg / (t - wt_[cl]) : 0; sp_[cl] = sp_[cl] <= 0 ? inst : sp_[cl] * 0.8 + inst * 0.2; wt_[cl] = t; wg_[cl] = W.got; d->speed = (long long)sp_[cl]; } } /* how fast, for the page and the notification */
-    if (W.total > 0 && d->state == DL_RUNNING && too_big(d)) { W.stop = 1; if (tor) td_end(0); drop_pack(W.idx); return; } /* the worker stops; its end is then ignored */
+      if (wi_[cl] != W.idx) { wi_[cl] = W.idx; wt_[cl] = t; wg_[cl] = wgot; sp_[cl] = d->speed > 0 ? (double)d->speed : 0; }
+      else if (t - wt_[cl] >= 0.5) { long long dg = wgot - wg_[cl]; double inst = dg > 0 ? dg / (t - wt_[cl]) : 0; sp_[cl] = sp_[cl] <= 0 ? inst : sp_[cl] * 0.8 + inst * 0.2; wt_[cl] = t; wg_[cl] = wgot; d->speed = (long long)sp_[cl]; } } /* how fast, for the page and the notification */
+    if (wtot > 0 && d->state == DL_RUNNING && too_big(d)) { W.stop = 1; if (tor) td_end(0); drop_pack(W.idx); return; } /* the worker stops; its end is then ignored */
     if (d->state == DL_CHOOSING) { d->got = d->size = 0; if (W.done) W.busy = 0; return; }
-    if (W.done && part) { rg_add(d, W.from, W.from + W.got); d->got = rg_cov(d); long long gs, ge; int all = d->size > 0 && !rg_gap(d, &gs, &ge), whole = W.got >= W.to - W.from + 1; /* a part done: its place kept; the next missing part next, on the same address */
+    if (W.done && part) { rg_add(d, W.from, W.from + wgot); d->got = rg_cov(d); long long gs, ge; int all = d->size > 0 && !rg_gap(d, &gs, &ge), whole = wgot >= W.to - W.from + 1; /* a part done: its place kept; the next missing part next, on the same address */
       if (!all && whole && tor && !W.stop && d->state == DL_RUNNING) { W.busy = 0; d->speed = 0; save(); start_from(W.idx, tdUrl); return; }
       if (all) { W.status = 206; d->got = d->size; } }
     if (W.done) { W.busy = 0; int ok = (W.status == 200 || W.status == 206) && d->got > 0 && (!d->size || d->got >= d->size); d->speed = 0;
@@ -357,7 +366,7 @@ static int dl_add_(const Item *it, const char *vid, const char *ep, const Stream
 }
 static void sv_drop(const char *id, const char *vid);
 void ph_dl_remove(int i) { load(); if (i < 0 || i >= nd) return;
-  if (is_p2p(&D[i])) { char k2[200]; key_of(i, k2, sizeof k2); for (int k = 0; k < NL; k++) if (!strcmp(k2, TDL[k].key)) { TDL[k].ahead = 0; TDL[k].url[0] = 0; TDL[k].key[0] = 0; TDL[k].tries = 0; } if (!strcmp(k2, tdWant)) tdWant[0] = 0; pxAt = 0; tdWait = 0; } /* (a torrent gone: the next one at once) */
+  if (is_p2p(&D[i])) { char k2[200]; key_of(i, k2, sizeof k2); for (int k = 0; k < NL; k++) if (!strcmp(k2, TDL[k].key)) { TDL[k].ahead = 0; TDL[k].url[0] = 0; TDL[k].key[0] = 0; TDL[k].tries = 0; } if (!strcmp(k2, tdWant)) tdWant[0] = 0; px_clear(); tdWait = 0; } /* (a torrent gone: the next one at once) */
   sv_drop(D[i].id, D[i].vid); /* (anything reading it stops) */ if (eng() && D[i].gid[0]) eng()->remove(D[i].gid, 1); remove(D[i].file);
   for (int k = 0; k < NL; k++) { Wk *w = &WK[k]; Td *t = &TDL[k]; if (w->busy && w->idx == i) { w->stop = 1; D[i].state = DL_PAUSED; } if (w->busy && w->idx > i) w->idx--; else if (w->busy && w->idx == i) w->idx = -1;
     if (t->on && t->idx == i) { t->on = 0; t->res = 0; t->idx = -1; p2p_fetch_end(t->fx); t->fx = 0; t->url[0] = 0; } else if (t->idx > i) t->idx--; }
@@ -374,7 +383,7 @@ static struct { char path[600], id[SB_ID], vid[SB_VID], up[SB_URL_MAX]; long lon
    not here yet comes from (the torrent engine, the link), and the parts the film fetched itself (written into the file,
    then counted by the download: what is watched ahead is downloaded too) */
 static void sv_drop(const char *id, const char *vid) { pthread_mutex_lock(&svMu); for (int q = 0; q < 4; q++) if (SV[q].live && !strcmp(SV[q].id, id) && !strcmp(SV[q].vid, vid)) { SV[q].live = 0; SV[q].tee = 0; } pthread_mutex_unlock(&svMu); }
-static void sv_update(void) { extern int player_open(void); pthread_mutex_lock(&svMu); for (int k = 0; k < 4; k++) if (SV[k].live) { if (SV[k].tee && !player_open()) { for (int L = 0; L < NL; L++) if (TDL[L].url[0] && !strcmp(TDL[L].url, SV[k].teeUp)) { char k2[200]; snprintf(k2, sizeof k2, "%s|%s", SV[k].id, SV[k].vid); TDL[L].url[0] = 0; pxAt = 0;
+static void sv_update(void) { extern int player_open(void); pthread_mutex_lock(&svMu); for (int k = 0; k < 4; k++) if (SV[k].live) { if (SV[k].tee && !player_open()) { for (int L = 0; L < NL; L++) if (TDL[L].url[0] && !strcmp(TDL[L].url, SV[k].teeUp)) { char k2[200]; snprintf(k2, sizeof k2, "%s|%s", SV[k].id, SV[k].vid); TDL[L].url[0] = 0; px_clear();
         for (int j = 0; j < nd; j++) if (!strcmp(D[j].id, SV[k].id) && !strcmp(D[j].vid, SV[k].vid) && D[j].state == DL_RUNNING && lane_of(j) < 0) { D[j].state = DL_QUEUED; TDL[L].ahead = 0; snprintf(tdWant, sizeof tdWant, "%s", k2); tdWait = 0; } }
       SV[k].tee = 0; SV[k].teeUp[0] = 0; SV[k].up[0] = 0; } /* (the film gone: its engine address too; the download on its own at once, first) */
     int i = find(SV[k].id, SV[k].vid); if (i >= 0 && SV[k].tee && strncmp(D[i].url, SV[k].teeSrc, strlen(SV[k].teeSrc))) i = -1; /* (a download of another torrent of it: nothing kept from this one) */
@@ -383,43 +392,99 @@ static void sv_update(void) { extern int player_open(void); pthread_mutex_lock(&
     if (SV[k].tee && is_p2p(d) && SV[k].size > 0 && d->size != SV[k].size) { d->size = SV[k].size; d->nrg = 0; d->got = 0; } /* (the torrent's own size, not the addon's guess: the film sees the same file) */
     if (SV[k].tee && is_p2p(d)) { int L = -1; char k2[200]; snprintf(k2, sizeof k2, "%s|%s", d->id, d->vid); for (int q = 0; q < NL; q++) if (!strcmp(TDL[q].key, k2)) L = q; if (L < 0) for (int q = 0; q < NL; q++) if (!TDL[q].on && !WK[q].busy && !TDL[q].ahead && !TDL[q].url[0]) { L = q; break; } if (L >= 0) { snprintf(TDL[L].url, sizeof TDL[L].url, "%s", SV[k].teeUp); snprintf(TDL[L].key, sizeof TDL[L].key, "%s", k2); } } /* (downloading as the film plays it; on from there after) */ /* (a download asked for while it plays: its file, at once) */
     if (SV[k].badB > SV[k].badA) { rg_cut(d->rg, &d->nrg, SV[k].badA, SV[k].badB); d->got = rg_cov(d); if (d->state == DL_DONE) d->state = DL_QUEUED; SV[k].badA = SV[k].badB = 0; save(); } /* (a bad part found by the film: missing again) */
-    if (is_p2p(d)) { for (int q = 0; q < SV[k].npend; q++) rg_add(d, SV[k].pend[q][0], SV[k].pend[q][1]); int L = lane_of(i); Wk *w = L >= 0 ? &WK[L] : NULL; if (SV[k].npend) { d->got = rg_cov(d) + (w && w->busy && w->idx == i && w->to >= 0 ? w->got : 0); } SV[k].npend = 0;
-      memcpy(SV[k].rg, d->rg, sizeof d->rg); SV[k].nrg = d->nrg; if (w && w->busy && w->idx == i && w->to >= 0 && w->got > 0 && SV[k].nrg < 24) { SV[k].rg[SV[k].nrg][0] = w->from; SV[k].rg[SV[k].nrg][1] = w->from + w->got; SV[k].nrg++; } SV[k].wr = 1; }
+    if (is_p2p(d)) { for (int q = 0; q < SV[k].npend; q++) rg_add(d, SV[k].pend[q][0], SV[k].pend[q][1]); int L = lane_of(i); Wk *w = L >= 0 ? &WK[L] : NULL; long long wg = (w && w->busy && w->idx == i && w->to >= 0) ? wk_got(w) : 0; if (SV[k].npend) { d->got = rg_cov(d) + wg; } SV[k].npend = 0;
+      memcpy(SV[k].rg, d->rg, sizeof d->rg); SV[k].nrg = d->nrg; if (wg > 0 && SV[k].nrg < 24) { SV[k].rg[SV[k].nrg][0] = w->from; SV[k].rg[SV[k].nrg][1] = w->from + wg; SV[k].nrg++; } SV[k].wr = 1; }
     else { SV[k].rg[0][0] = 0; SV[k].rg[0][1] = d->got; SV[k].nrg = d->got > 0; SV[k].wr = 0; } /* (a link's download: in order, from the start) */
     SV[k].got = d->got; if (d->size > 0) SV[k].size = d->size; SV[k].done = d->state == DL_DONE; if (d->file[0]) snprintf(SV[k].path, sizeof SV[k].path, "%s", d->file);
     if (is_p2p(d)) { char k2[200]; snprintf(k2, sizeof k2, "%s|%s", d->id, d->vid); const char *lu = ""; for (int q = 0; q < NL; q++) if (TDL[q].url[0] && !strcmp(k2, TDL[q].key)) lu = TDL[q].url; snprintf(SV[k].up, sizeof SV[k].up, "%s", SV[k].tee && SV[k].teeUp[0] ? SV[k].teeUp : lu); } else snprintf(SV[k].up, sizeof SV[k].up, "%s", !strncmp(d->url, "http", 4) ? d->url : ""); } pthread_mutex_unlock(&svMu); }
-static int px_busy_key(const char *key) { if (!px_busy() || !key || !key[0]) return 0; int k = pxK; if (k < 0 || k >= 4) return 0; char k2[200]; pthread_mutex_lock(&svMu); snprintf(k2, sizeof k2, "%s|%s", SV[k].id, SV[k].vid); pthread_mutex_unlock(&svMu); return !strcmp(k2, key); }
+static int px_busy_key(const char *key) { if (!key || !key[0]) return 0; pthread_mutex_lock(&pxMu); double a = pxAt; int k = pxK; pthread_mutex_unlock(&pxMu); if (a <= 0 || mono_s() - a >= 12 || k < 0 || k >= 4) return 0; char k2[200]; pthread_mutex_lock(&svMu); snprintf(k2, sizeof k2, "%s|%s", SV[k].id, SV[k].vid); pthread_mutex_unlock(&svMu); return !strcmp(k2, key); }
 /* a part not here yet: from its source to the player, written into the file on the way (a torrent's) */
-typedef struct { int c, ok, k, wr; long long at, mark; FILE *f; int chk; } Px;
-static void px_hdr(const char *line, void *ud) { Px *x = ud; if (!strncmp(line, "HTTP/", 5)) { const char *sp = strchr(line, ' '); x->ok = sp && atoi(sp + 1) == 206; } }
+typedef struct { int c, ok, k, wr, preview, sockErr; long long at, end, mark; FILE *f; int chk; } Px;
+static void px_hdr(const char *line, void *ud) { Px *x = ud; if (!strncmp(line, "HTTP/", 5)) { const char *sp = strchr(line, ' '); int code = sp ? atoi(sp + 1) : 0; x->ok = code == 206 || (code == 200 && x->at == 0); } }
 static void px_push(Px *x) { if (!x->wr || x->at <= x->mark) return; pthread_mutex_lock(&svMu); if (SV[x->k].npend < 16) { SV[x->k].pend[SV[x->k].npend][0] = x->mark; SV[x->k].pend[SV[x->k].npend][1] = x->at; SV[x->k].npend++; x->mark = x->at; } pthread_mutex_unlock(&svMu); }
 static int px_body(const unsigned char *p, size_t n, void *ud) { Px *x = ud;
-  if (!p || !n) { char t; return !(recv(x->c, &t, 1, MSG_PEEK | MSG_DONTWAIT) == 0); } /* (the player gone: this fetch ends at once) */
-  { int lv; pthread_mutex_lock(&svMu); lv = SV[x->k].live; pthread_mutex_unlock(&svMu); if (!lv) return 0; } /* (its download deleted: this read ends at once) */
-  pxAt = mono_s(); pxK = x->k; if (!x->ok) return 0;
-  if (!x->wr && ++x->chk % 16 == 0) { char pa[600] = ""; pthread_mutex_lock(&svMu); if (SV[x->k].wr && SV[x->k].path[0]) snprintf(pa, sizeof pa, "%s", SV[x->k].path); pthread_mutex_unlock(&svMu); if (pa[0] && (x->f = fopen(pa, "r+b"))) { x->wr = 1; x->mark = x->at; } } /* (a download asked for while this plays: kept from here on) */
+  if (!p || !n) { char t; if (recv(x->c, &t, 1, MSG_PEEK | MSG_DONTWAIT) == 0) { x->sockErr = 1; return 0; } return 1; } /* (the player gone: this fetch ends at once) */
+  { int lv; pthread_mutex_lock(&svMu); lv = SV[x->k].live; pthread_mutex_unlock(&svMu); if (!lv) { x->sockErr = 1; return 0; } } /* (its download deleted: this read ends at once) */
+  if (!x->preview) px_touch(x->k);
+  if (!x->ok) return 0;
+  if (x->end >= 0) { long long rem = x->end - x->at + 1; if (rem <= 0) return 0; if ((long long)n > rem) n = (size_t)rem; }
+  if (!x->wr && !x->preview && ++x->chk % 16 == 0) { char pa[600] = ""; pthread_mutex_lock(&svMu); if (SV[x->k].wr && SV[x->k].path[0]) snprintf(pa, sizeof pa, "%s", SV[x->k].path); pthread_mutex_unlock(&svMu); if (pa[0] && (x->f = fopen(pa, "r+b"))) { x->wr = 1; x->mark = x->at; } } /* (a download asked for while this plays: kept from here on) */
   int kept = x->f && fseeko(x->f, x->at, SEEK_SET) == 0 && fwrite(p, 1, n, x->f) == n; if (!kept && x->f) { px_push(x); fclose(x->f); x->f = NULL; } /* (kept in the file; a write that fails: kept no further) */
-  if (send(x->c, p, n, MSG_NOSIGNAL) <= 0) { if (kept) { x->at += (long long)n; px_push(x); } return 0; } x->at += (long long)n; if (!kept) x->mark = x->at;
-  if (x->f && x->at - x->mark >= 1 << 20) { fflush(x->f); px_push(x); } return 1; } /* (counted every MB) */
+  size_t off = 0;
+  while (off < n) {
+    ssize_t w = send(x->c, p + off, n - off, MSG_NOSIGNAL);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) { x->sockErr = 1; if (kept) { x->at += (long long)n; px_push(x); } return 0; }
+    off += (size_t)w;
+  }
+  x->at += (long long)n; if (!kept) x->mark = x->at;
+  if (x->f && x->at - x->mark >= 1 << 20) { fflush(x->f); px_push(x); }
+  if (x->end >= 0 && x->at > x->end) return 0;
+  return 1; } /* (counted every MB) */
 static void *sv_client(void *arg) { int c = (int)(intptr_t)arg; char req[2048]; int n = (int)recv(c, req, sizeof req - 1, 0); if (n <= 0) { close(c); return NULL; } req[n] = 0;
-  int k = -1; sscanf(req, "%*s /%d", &k); long long from = 0; const char *rg = strcasestr(req, "\nRange: bytes="); if (rg) from = atoll(rg + 14);
-  if (k < 0 || k >= 4) { const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"; send(c, nf, strlen(nf), 0); close(c); return NULL; }
+  char meth[16] = "", target[128] = ""; int k = -1;
+  if (sscanf(req, "%15s %127s", meth, target) == 2) sscanf(target, "/%d", &k);
+  int isHead = !strcasecmp(meth, "HEAD");
+  int isPreview = strstr(target, "preview") != NULL;
+  if (k < 0 || k >= 4) { const char *nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"; send(c, nf, strlen(nf), MSG_NOSIGNAL); close(c); return NULL; }
   pthread_mutex_lock(&svMu); long long size = SV[k].size; char path[600]; snprintf(path, sizeof path, "%s", SV[k].path);
-  { double t = mono_s(); int seen = 0; if (rg && from > 0) { for (int q = 0; q < 8; q++) { long long d0 = from - SV[k].hFrom[q]; double age = t - SV[k].hAt[q]; if (SV[k].hAt[q] > 0 && age > 5 && age < 45 && d0 <= (64ll << 10) && d0 >= -(4ll << 20)) seen++; }
+  long long from = 0, reqEnd = size - 1; int hasRange = 0, hasEnd = 0, badRange = 0;
+  const char *rg = strcasestr(req, "\nRange:");
+  if (rg) {
+    const char *p = rg + 7; while (*p == ' ' || *p == '\t') p++;
+    if (!strncasecmp(p, "bytes=", 6)) {
+      p += 6; hasRange = 1;
+      if (*p == '-') {
+        long long suf = atoll(p + 1);
+        if (suf <= 0 || size <= 0) badRange = 1;
+        else { from = suf >= size ? 0 : size - suf; reqEnd = size - 1; hasEnd = 1; }
+      } else {
+        char *ep = NULL; from = strtoll(p, &ep, 10);
+        if (!ep || ep == p || *ep != '-') badRange = 1;
+        else if (ep[1] >= '0' && ep[1] <= '9') { reqEnd = strtoll(ep + 1, NULL, 10); hasEnd = 1; if (reqEnd >= size) reqEnd = size - 1; }
+      }
+    }
+  }
+  if (size <= 0 || badRange || from < 0 || from >= size || reqEnd < from) {
+    pthread_mutex_unlock(&svMu);
+    const char *nr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n";
+    send(c, nr, strlen(nr), MSG_NOSIGNAL); close(c); return NULL;
+  }
+  if (!isHead && !isPreview && !hasEnd) {
+    double t = mono_s(); int seen = 0;
+    if (hasRange && from > 0) { for (int q = 0; q < 8; q++) { long long d0 = from - SV[k].hFrom[q]; double age = t - SV[k].hAt[q]; if (SV[k].hAt[q] > 0 && age > 5 && age < 45 && d0 <= (64ll << 10) && d0 >= -(4ll << 20)) seen++; }
       SV[k].hFrom[SV[k].hN % 8] = from; SV[k].hAt[SV[k].hN % 8] = t; SV[k].hN++; } /* (the player opened it at the same place again and again, seconds apart: stuck there) */
-    if (seen >= 2 && SV[k].wr && !SV[k].done) { long long a = from > (2ll << 20) ? from - (2ll << 20) : 0, b = from + (48ll << 20); SV[k].badA = a; SV[k].badB = b; rg_cut(SV[k].rg, &SV[k].nrg, a, b); memset(SV[k].hAt, 0, sizeof SV[k].hAt); fprintf(stderr, "[dl] the film came back to %lld MB again: that part fetched afresh\n", from >> 20); } } /* (the player stuck at the same place twice: what the file holds there is bad; from the torrent, kept anew) */
+    if (seen >= 2 && SV[k].wr && !SV[k].done) { long long a = from > (2ll << 20) ? from - (2ll << 20) : 0, b = from + (48ll << 20); SV[k].badA = a; SV[k].badB = b; rg_cut(SV[k].rg, &SV[k].nrg, a, b); memset(SV[k].hAt, 0, sizeof SV[k].hAt); fprintf(stderr, "[dl] the film came back to %lld MB again: that part fetched afresh\n", from >> 20); }
+  } /* (the player stuck at the same place twice: what the file holds there is bad; from the torrent, kept anew) */
   pthread_mutex_unlock(&svMu);
-  if (size <= 0 || from >= size) { const char *nr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n"; send(c, nr, strlen(nr), 0); close(c); return NULL; }
-  char h[400]; int hl = snprintf(h, sizeof h, "HTTP/1.1 %s\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\n%s%lld-%lld/%lld\r\nConnection: close\r\n\r\n", rg ? "206 Partial Content" : "200 OK", size - from, rg ? "Content-Range: bytes " : "X-Range: ", from, size - 1, size);
-  if (send(c, h, hl, 0) <= 0) { close(c); return NULL; }
+  long long respLen = reqEnd - from + 1;
+  char h[400]; int hl = snprintf(h, sizeof h, "HTTP/1.1 %s\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: %lld\r\n%s%lld-%lld/%lld\r\nConnection: close\r\n\r\n", hasRange ? "206 Partial Content" : "200 OK", respLen, hasRange ? "Content-Range: bytes " : "X-Range: ", from, reqEnd, size);
+  if (send(c, h, hl, MSG_NOSIGNAL) <= 0 || isHead) { close(c); return NULL; }
   FILE *f = NULL; char *b = malloc(1 << 16); long long pos = from; int idle = 0;
-  while (pos < size && b) { pthread_mutex_lock(&svMu); long long end = SV[k].done ? size : rg_end_at((const long long (*)[2])SV[k].rg, SV[k].nrg, pos); int live = SV[k].live, wr = SV[k].wr; char up[SB_URL_MAX]; snprintf(up, sizeof up, "%s", SV[k].up); if (!path[0] && SV[k].path[0]) snprintf(path, sizeof path, "%s", SV[k].path); pthread_mutex_unlock(&svMu);
+  while (pos <= reqEnd && b) { pthread_mutex_lock(&svMu); long long end = SV[k].done ? size : rg_end_at((const long long (*)[2])SV[k].rg, SV[k].nrg, pos); int live = SV[k].live, wr = SV[k].wr; char up[SB_URL_MAX]; snprintf(up, sizeof up, "%s", SV[k].up); if (!path[0] && SV[k].path[0]) snprintf(path, sizeof path, "%s", SV[k].path); pthread_mutex_unlock(&svMu);
     if (!live) break;
-    if (end > pos) { idle = 0; if (!f) { f = path[0] ? fopen(path, "rb") : NULL; if (!f) { usleep(200000); continue; } } long long want = end - pos; if (want > (1 << 16)) want = 1 << 16;
+    if (end > pos) { idle = 0; if (!f) { f = path[0] ? fopen(path, "rb") : NULL; if (!f) { usleep(200000); continue; } } long long lim = reqEnd + 1; if (end > lim) end = lim; long long want = end - pos; if (want > (1 << 16)) want = 1 << 16;
       if (fseeko(f, pos, SEEK_SET)) break; size_t r = fread(b, 1, (size_t)want, f); if (r == 0) { clearerr(f); usleep(100000); continue; } if (send(c, b, r, MSG_NOSIGNAL) <= 0) break; pos += (long long)r; continue; }
-    /* not here yet: from its source, at once (kept on the way); without one, a moment for it to come (two minutes at most) */
-    if (up[0]) { Px x = { c, 0, k, wr, pos, pos, NULL, 0 }; if (wr && path[0]) { x.f = fopen(path, "r+b"); } char hd[64]; snprintf(hd, sizeof hd, "Range: bytes=%lld-", pos);
-      pxAt = mono_s(); pxK = k; net_pipe_sync(up, hd, 0, px_hdr, px_body, &x, 30); if (x.f) { fflush(x.f); fclose(x.f); } px_push(&x); break; }
+    /* not here yet: from its source, at once (kept on the way); preserve ?preview and Range end-bytes so background probes never hijack playback pieces */
+    if (up[0]) {
+      char upUrl[SB_URL_MAX + 16];
+      if (isPreview && !strstr(up, "preview")) snprintf(upUrl, sizeof upUrl, "%s%spreview", up, strchr(up, '?') ? "&" : "?");
+      else snprintf(upUrl, sizeof upUrl, "%s", up);
+      Px x = { c, 0, k, isPreview ? 0 : wr, isPreview, 0, pos, hasEnd ? reqEnd : -1, pos, NULL, 0 };
+      if (!isPreview && wr && path[0]) { x.f = fopen(path, "r+b"); }
+      char hd[96];
+      if (hasEnd) snprintf(hd, sizeof hd, "Range: bytes=%lld-%lld", pos, reqEnd);
+      else snprintf(hd, sizeof hd, "Range: bytes=%lld-", pos);
+      if (!isPreview) px_touch(k);
+      net_pipe_sync(upUrl, hd, 0, px_hdr, px_body, &x, isPreview ? 15 : 60);
+      if (x.f) { fflush(x.f); fclose(x.f); }
+      px_push(&x);
+      if (x.sockErr || isPreview || x.at > reqEnd) break;
+      if (x.at > pos) { pos = x.at; idle = 0; continue; }
+      if (++idle > 10) break;
+      usleep(200000);
+      continue;
+    }
     usleep(200000); if (++idle > 600) break; }
   free(b); if (f) fclose(f); close(c); return NULL; }
 /* The phone's own server for a download still coming. iOS takes an app's listening sockets back while it is suspended

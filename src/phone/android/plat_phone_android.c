@@ -13,6 +13,8 @@
 #include <pthread.h>
 #include <ctype.h>
 #include <math.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
 #include "cJSON.h"
@@ -20,6 +22,7 @@
 #include "platform/mem.h"
 #include "core/keys.h"
 #include "core/video.h"
+#include "core/vcache.h"
 #include "core/applog.h"
 #include <SDL2/SDL_timer.h>
 #include "phone/phone.h"
@@ -72,7 +75,11 @@ static int meminfo(const char *key) { FILE *f = fopen("/proc/meminfo", "r"); if 
   while (fgets(l, sizeof l, f)) if (!strncmp(l, key, kl)) { v = atoi(l + kl) / 1024; break; } fclose(f); return v; }
 int plat_mem_total_mb(void) { if (getenv("SB_MEMMB")) return atoi(getenv("SB_MEMMB")); int v = meminfo("MemTotal:"); return v > 0 ? v : 0; }
 int plat_mem_free_mb(void) { return meminfo("MemAvailable:"); }
-void plat_thread_background(int nice) { (void)nice; }
+void plat_thread_background(int nice) {
+  if (nice < 0) nice = 0;
+  if (nice > 19) nice = 19;
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice);
+}
 int plat_lifecycle(const SDL_Event *e) { if (e->type == SDL_APP_DIDENTERFOREGROUND) return 1; if (e->type == SDL_APP_DIDENTERBACKGROUND) return -1; return 0; }
 const char *plat_ui_locale(void) { static char loc[32]; if (!loc[0]) { JNIEnv *e = env(); jmethodID m = sm(e, "locale", "()Ljava/lang/String;"); if (m) jstr_copy(e, (*e)->CallStaticObjectMethod(e, cls(e), m), loc, sizeof loc); } return loc[0] ? loc : NULL; }
 char *plat_luna_call(const char *uri, const char *payload, int timeoutMs) { (void)uri; (void)payload; (void)timeoutMs; return NULL; }
@@ -136,7 +143,7 @@ void pplat_multicast(int on) { JNIEnv *e = env(); jmethodID m = sm(e, "multicast
 #define NQ 16
 static struct { char key[300]; double pos, dur; int state; } Q[NQ]; static int qh, qt; static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER;
 /* a line for the app's log from the Java side (its freeze watchdog): through stderr, as every native line */
-JNIEXPORT void JNICALL Java_app_stremioorigin_phone_MainActivity_nativeLog(JNIEnv *e, jclass c, jstring line) { (void)c; char b[8192]; jstr_copy(e, line, b, sizeof b); (void)line; if (b[0]) { if (!strncmp(b, "[ctx] net ", 10)) { extern void crashrep_set_net(const char *); crashrep_set_net(b + 10); } else if (!strncmp(b, "[ctx] audio ", 12)) { char *bar = strchr(b + 12, '|'); if (bar) { *bar = 0; extern void crashrep_ctx(const char *, const char *, ...); crashrep_ctx("audio", "out %s (%s), digital -, passthrough no", b + 12, bar + 1); } } /* (the sound's route, from MainActivity.audioWatch: by kind, never a device's name) */ else { extern void applog_line(const char *); applog_line(b); } } } /* (the network: crashrep_set_net says its line once, and keeps it for Share logs' header) */ /* (the network's changes: Share logs' header says it too) */ /* (straight into the log: libVLC holds stderr while it opens a film) */
+JNIEXPORT void JNICALL Java_app_stremioorigin_phone_MainActivity_nativeLog(JNIEnv *e, jclass c, jstring line) { (void)c; char b[8192]; jstr_copy(e, line, b, sizeof b); (void)line; if (b[0]) { if (!strncmp(b, "[ctx] net ", 10)) { extern void crashrep_set_net(const char *); crashrep_set_net(b + 10); int online = strstr(b + 10, "no internet") == NULL && strncmp(b + 10, "none", 4) != 0; int wifi = !strncmp(b + 10, "wifi", 4) || !strncmp(b + 10, "ethernet", 8); vcache_on_network_change(online, wifi); } else if (!strncmp(b, "[ctx] bg ", 9)) { vcache_set_background(atoi(b + 9)); } else if (!strncmp(b, "[ctx] audio ", 12)) { char *bar = strchr(b + 12, '|'); if (bar) { *bar = 0; extern void crashrep_ctx(const char *, const char *, ...); crashrep_ctx("audio", "out %s (%s), digital -, passthrough no", b + 12, bar + 1); } } /* (the sound's route, from MainActivity.audioWatch: by kind, never a device's name) */ else { extern void applog_line(const char *); applog_line(b); } } } /* (the network: crashrep_set_net says its line once, and keeps it for Share logs' header) */ /* (the network's changes: Share logs' header says it too) */ /* (straight into the log: libVLC holds stderr while it opens a film) */
 JNIEXPORT void JNICALL Java_app_stremioorigin_phone_MainActivity_nativeProgress(JNIEnv *e, jclass c, jstring key, jlong pos, jlong dur, jint state) { (void)c;
   char k[300]; const char *s = (*e)->GetStringUTFChars(e, key, NULL); snprintf(k, sizeof k, "%s", s ? s : ""); if (s) (*e)->ReleaseStringUTFChars(e, key, s);
   pthread_mutex_lock(&qmu); int n = (qt + 1) % NQ; if (n != qh) { snprintf(Q[qt].key, sizeof Q[qt].key, "%s", k); Q[qt].pos = pos / 1000.0; Q[qt].dur = dur / 1000.0; Q[qt].state = state; qt = n; } pthread_mutex_unlock(&qmu); }
@@ -148,20 +155,22 @@ int pplat_progress(char *key, int cap, double *pos, double *dur, int *state) {
 static jmethodID vm(const char *name, const char *sig) { return sm(env(), name, sig); }
 
 static struct { long long st, pos, dur, buf, w, h, live; int stuck; } V; static char vErr[96]; static int surfW = 1, surfH = 1, vHasMedia; static double seekTo = -1; static Uint32 seekAt;
+static long long vRaw = -1; static Uint32 vRawAt, vLastTick; static double vClk, vRate = 1.0;
+static void vclk_reset(void) { vRaw = -1; vRawAt = 0; vLastTick = 0; vClk = 0; seekTo = -1; }
 static void vcall(const char *name) { JNIEnv *e = env(); jmethodID m = vm(name, "()V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m); }
 int video_init(const char *appId) { (void)appId; return 1; }
 void video_load(const char *url) { fprintf(stderr, "[video] load %.160s\n", url); JNIEnv *e = env(); jmethodID m = vm("vLoad", "(Ljava/lang/String;Ljava/lang/String;J)V"); if (!m) return;
   const char *h = ""; /* a stream's own headers go through the app's local proxy (core/hproxy.c), as on the TV */
   jstring a = js(e, url), b = js(e, h); (*e)->CallStaticVoidMethod(e, cls(e), m, a, b, (jlong)0); (*e)->DeleteLocalRef(e, a); (*e)->DeleteLocalRef(e, b);
-  memset(&V, 0, sizeof V); V.st = 1; vErr[0] = 0; vHasMedia = 1; seekTo = -1; }
+  memset(&V, 0, sizeof V); V.st = 1; vErr[0] = 0; vHasMedia = 1; vclk_reset(); }
 void video_load_timed(const char *base, double durSec) { video_load(base); (void)durSec; }
 void video_set_live(int on) { JNIEnv *e = env(); jmethodID m = vm("vSetLive", "(Z)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jboolean)(on != 0)); } /* a live broadcast: a stall reopens it at the live edge */
 void video_live_rejoin(void) { vcall("vLiveRejoin"); } /* a live broadcast after a pause: where it is now */
 void plat_pointer_visible(int on) { (void)on; } /* (a TV's pointer: none on a phone) */
-void video_unload(void) { vcall("vUnload"); memset(&V, 0, sizeof V); vHasMedia = 0; }
+void video_unload(void) { vcall("vUnload"); memset(&V, 0, sizeof V); vHasMedia = 0; vclk_reset(); }
 void video_play(void) { vcall("vPlay"); }
 void video_pause(void) { vcall("vPause"); }
-void video_seek(double sec) { JNIEnv *e = env(); jmethodID m = vm("vSeek", "(J)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jlong)(sec * 1000)); seekTo = sec; seekAt = SDL_GetTicks(); V.pos = (long long)(sec * 1000); }
+void video_seek(double sec) { JNIEnv *e = env(); jmethodID m = vm("vSeek", "(J)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jlong)(sec * 1000)); seekTo = sec; seekAt = SDL_GetTicks(); vClk = sec; V.pos = (long long)(sec * 1000); }
 double video_time(void) { return V.pos / 1000.0; }
 double video_duration(void) { return V.dur / 1000.0; }
 double video_buffered_end(void) { return V.buf / 1000.0; }
@@ -221,20 +230,34 @@ static int vPic; int video_has_picture(void) { return vPic; } /* (a video output
 int video_partial_plane(void) { return 1; }
 void video_pump(void) {
   JNIEnv *e = env(); static jmethodID m; if (!m) m = vm("vPoll", "()[J"); if (!m || !vHasMedia) return;
-  jlongArray a = (*e)->CallStaticObjectMethod(e, cls(e), m); if (!a) return; jlong v[9] = { 0 }; jsize an = (*e)->GetArrayLength(e, a); (*e)->GetLongArrayRegion(e, a, 0, an < 9 ? an : 9, v); (*e)->DeleteLocalRef(e, a);
+  jlongArray a = (*e)->CallStaticObjectMethod(e, cls(e), m); if (!a) return; jlong v[10] = { 0 }; jsize an = (*e)->GetArrayLength(e, a); (*e)->GetLongArrayRegion(e, a, 0, an < 10 ? an : 10, v); (*e)->DeleteLocalRef(e, a);
   V.st = v[0]; V.dur = v[2]; V.w = v[4]; V.h = v[5]; V.live = v[6]; vPic = (int)v[8];
   /* the clock: libVLC tells the time a few times a second, a little unevenly; the player sees a smooth clock that follows
-     it and never steps back while playing (a seek sets it). A real wait: libVLC's own time not moving for 0.9 s. */
-  static long long raw = -1; static Uint32 rawAt, lastTick; static double clk; Uint32 nowT = SDL_GetTicks(); double fdt = lastTick ? (nowT - lastTick) / 1000.0 : 0; lastTick = nowT;
-  if (v[1] != raw) { raw = v[1]; rawAt = nowT; }
+     it and never steps back while playing (a seek sets it). A real wait: libVLC's own time not moving (scaled for slow speeds). */
+  Uint32 nowT = SDL_GetTicks(); double fdt = vLastTick ? (nowT - vLastTick) / 1000.0 : 0; if (fdt > 0.25) fdt = 0.25; vLastTick = nowT;
+  if (v[1] != vRaw) { vRaw = v[1]; vRawAt = nowT; }
   int full = v[3] >= 100; /* libVLC's cache full: whatever its clock says, nothing waits (some files' clocks move in jumps of seconds) */
-  int stuck = V.st == 2 && V.live && nowT - rawAt > 900 && !full; V.stuck = stuck;
-  if (seekTo >= 0) { clk = seekTo; if (llabs(raw - (long long)(seekTo * 1000)) < 1500 && nowT - seekAt > 150) seekTo = -1; else if (nowT - seekAt > 4000) { seekTo = -1; clk = raw / 1000.0; } }
-  else if (V.st == 2 && !stuck) { Uint32 cap = full ? 8000 : 1000; double target = (raw + (long long)(nowT - rawAt < cap ? nowT - rawAt : cap)) / 1000.0, err = target - clk; /* (on, smoothly, through a jumpy clock) */
-    if (fabs(err) > 0.8) clk = target; else { double n = clk + fdt + err * 0.08; if (n > clk) clk = n; } }
-  else clk = raw / 1000.0;
-  V.pos = (long long)(clk * 1000);
-  V.buf = V.pos + (v[3] >= 100 ? 30000 : (long long)v[3] * 300);
+  double rate = vRate > 0.1 ? vRate : 1.0;
+  Uint32 stuckMs = (Uint32)(900.0 / (rate < 1.0 ? rate : 1.0));
+  if (stuckMs > 2500) stuckMs = 2500;
+  int stuck = V.st == 2 && V.live && nowT - vRawAt > stuckMs && !full; V.stuck = stuck;
+  if (seekTo >= 0) {
+    vClk = seekTo;
+    int seekLanded = an >= 10 ? (v[9] != 0) : (vRaw >= 0 && llabs(vRaw - (long long)(seekTo * 1000)) < 1500);
+    if (seekLanded && nowT - seekAt > 80) { seekTo = -1; vClk = vRaw >= 0 ? vRaw / 1000.0 : seekTo; }
+    else if (nowT - seekAt > 4000) { seekTo = -1; vClk = vRaw >= 0 ? vRaw / 1000.0 : seekTo; }
+  } else if (V.st == 2 && !stuck) {
+    Uint32 cap = full ? 8000 : stuckMs + 200;
+    double sinceS = (double)(nowT - vRawAt < cap ? nowT - vRawAt : cap) / 1000.0;
+    double target = (vRaw >= 0 ? vRaw : 0) / 1000.0 + sinceS * rate;
+    double err = target - vClk; /* (on, smoothly, through a jumpy clock at 60/90/120 Hz and any playback rate) */
+    if (fabs(err) > 0.8) vClk = target;
+    else { double gain = 1.0 + err * 1.5; if (gain < 0.25) gain = 0.25; if (gain > 2.0) gain = 2.0; vClk += fdt * rate * gain; }
+  } else if (vRaw >= 0) {
+    vClk = vRaw / 1000.0;
+  }
+  V.pos = (long long)(vClk * 1000);
+  V.buf = V.pos + (v[3] >= 100 ? 1500 : (long long)v[3] * 15); /* honest libVLC input buffer (~1.5 s when full) */
   if (V.st == 6 && !vErr[0]) { jmethodID me = vm("vError", "()Ljava/lang/String;"); if (me) jstr_copy(e, (*e)->CallStaticObjectMethod(e, cls(e), me), vErr, sizeof vErr); }
 }
 int video_edge_colors(uint32_t *out4) { (void)out4; return 0; } /* (the picture is on its own surface under the app: the channel's colours light its box) */
@@ -250,7 +273,7 @@ int pplat_pip(void) { JNIEnv *e = env(); jmethodID m = vm("vPip", "()Z"); return
 void pplat_pip_sub(const char *t) { static char was[1200]; if (!t) { was[0] = 1; was[1] = 0; return; } /* (NULL: forget what was sent: the window's text was cleared there) */ if (!strcmp(was, t)) return; snprintf(was, sizeof was, "%s", t); { static int nLog; if (nLog < 40) { nLog++; fprintf(stderr, "[pip] subtitle: \"%.30s\"\n", t); } } /* (the first ones: proof in the log that they move) */
   JNIEnv *e = env(); jmethodID m = vm("vPipSubB", "([B)V"); if (!m) return; jsize n = (jsize)strlen(t); jbyteArray b = (*e)->NewByteArray(e, n); if (!b) return; (*e)->SetByteArrayRegion(e, b, 0, n, (const jbyte *)t); (*e)->CallStaticVoidMethod(e, cls(e), m, b); (*e)->DeleteLocalRef(e, b); } /* (bytes, read as UTF-8 there: any text a file holds, never a JNI abort on a malformed one) */
 void pplat_haptic(void) { JNIEnv *e = env(); jmethodID m = vm("haptic", "()V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m); }
-void pplat_rate(float r) { JNIEnv *e = env(); jmethodID m = vm("vRate", "(F)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jfloat)r); }
+void pplat_rate(float r) { vRate = r > 0 ? r : 1.0; JNIEnv *e = env(); jmethodID m = vm("vRate", "(F)V"); if (m) (*e)->CallStaticVoidMethod(e, cls(e), m, (jfloat)vRate); }
 void video_set_rate(float rate) { pplat_rate(rate > 0 ? rate : 1); } /* (the shared player's speed: Media3 keeps it over loads) */
 int video_rate_refused(void) { return 0; } /* (Media3 takes every speed from 0.5 to 2) */
 void video_ss_tick(void) {} /* (the TV's screen saver: a phone keeps its screen on by the window's flag) */

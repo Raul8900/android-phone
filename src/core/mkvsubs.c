@@ -710,7 +710,8 @@ static int scan_read(MkvSession *s, double hi, int urgent) {
     long hdr = il + sl; long long total = hdr + sz; long d = o + hdr;
     if (!s->cur.inCl) {
       if (id == ID_CLUSTER && sz >= 0) {
-        if (scanned_has(s, abs)) { o += (long)total; continue; } /* read before: skip it */
+        lock(s); int done = scanned_has(s, abs); unlock(s);
+        if (done) { o += (long)total; continue; } /* read before: skip it */
         s->cur.inCl = 1; s->cur.clStart = abs; s->cur.end = abs + total; s->cur.raw = -1; s->cur.ts = -1; o = d; continue; }
       if (sz < 0 || id == ID_EBML || id == ID_SEGMENT) { s->cur.on = 0; free(b); return NR_OK; } /* lost: locate again */
       o += (long)total; continue; /* Cues, Tags, Void... between Clusters */
@@ -897,21 +898,32 @@ static void *session_main(void *arg) { plat_thread_background(5);
     if (i < 0) {
       if (!s->hasScan) { wait_for(s, 1.0); continue; } /* wait for the playhead */
       /* scan: the lines at the playhead are urgent; beyond that gently, never while the player's buffer is low */
-      double now = now_pos(s), lo = now - BEHIND_S, hi = now + SCAN_AHEAD_S;
-      { lock(s); int cov = tap_covers(s, now), fresh = s->tapSeen && mono() - s->tapAt < 4; double tlo = s->tapLo, thi = s->tapHi; unlock(s); /* the TV's own bytes passing the relay: no second download beside them */
-        if (!s->tapSeen && (s->tapOpen > 0 || s->tapWanted) && mono() - s->harvestAt < 3) { wait_for(s, 0.3); continue; } /* (the TV's bytes are on their way through the relay: a moment for them first, no read of its own at the start) */
-        if (cov || (fresh && tlo <= now + 0.5 && thi >= now - 10)) { if (!s->tapHeld) { s->tapHeld = 1; fprintf(stderr, "[mkv] no reading beside the film: the TV's own bytes cover %.0f-%.0f s\n", tlo, s->tapHi); } wait_for(s, 0.5); continue; } /* (they cover the playhead, or are on their way to it) */
-        if (fresh && tlo > now && tlo < hi) hi = tlo; } /* (they start ahead of the playhead: only the stretch before them is read here) */
+      lock(s);
+      double now = now_pos(s), bufS = s->buffered;
+      int cov = tap_covers(s, now), fresh = s->tapSeen && mono() - s->tapAt < 4;
+      double tlo = s->tapLo, thi = s->tapHi;
+      int tapOpen = s->tapOpen, tapWanted = s->tapWanted, tapSeen = s->tapSeen;
+      double lo = now - BEHIND_S, hi = now + SCAN_AHEAD_S;
+      if (bufS >= 0 && bufS < SCAN_AHEAD_S) {
+        double cap = now + fmax(12.0, bufS - 2.0);
+        if (cap < hi) hi = cap; /* stay within vcache's cached frontier instead of opening a second upstream download */
+      }
+      if (fresh && tlo > now && tlo < hi) hi = tlo;
       if (s->cur.on && ((s->cur.ts >= 0 && s->cur.ts < lo - 120) || s->cur.ts > hi + 120)) s->cur.on = 0;
-      if (s->cur.on && !s->cur.inCl && s->cur.ts > hi) { wait_for(s, 1.0); continue; }
-      int urg = !s->cur.on || s->cur.ts < 0 || s->cur.ts < now + 10;
-      if (!urg && s->buffered >= 0 && s->buffered < SCAN_MIN_BUFFER_S) { wait_for(s, 1.0); continue; }
+      int curOn = s->cur.on, curInCl = s->cur.inCl;
+      double curTs = s->cur.ts;
+      unlock(s);
+      if (!tapSeen && (tapOpen > 0 || tapWanted) && mono() - s->harvestAt < 3) { wait_for(s, 0.3); continue; } /* (the TV's bytes are on their way through the relay: a moment for them first, no read of its own at the start) */
+      if (cov || (fresh && tlo <= now + 0.5 && thi >= now - 10)) { if (!s->tapHeld) { s->tapHeld = 1; fprintf(stderr, "[mkv] no reading beside the film: the TV's own bytes cover %.0f-%.0f s\n", tlo, thi); } wait_for(s, 0.5); continue; } /* (they cover the playhead, or are on their way to it) */
+      if (curOn && !curInCl && curTs > hi) { wait_for(s, 1.0); continue; }
+      int urg = !curOn || curTs < 0 || curTs < now + 10;
+      if (!urg && bufS >= 0 && bufS < SCAN_MIN_BUFFER_S) { wait_for(s, 1.0); continue; }
       double rw = rate_wait(s->scanSent, &s->nscanSent, urg ? RATE_URGENT : SCAN_RATE); if (rw > 0) { wait_for(s, rw); continue; }
       sent_push(s->scanSent, &s->nscanSent); double askedAt = mono();
-      { static MkvSession *said; if (said != s) { said = s; fprintf(stderr, "[mkv] reading near the playhead itself (%.0f s, up to %.0f s)%s\n", now, hi, s->tapSeen ? ", beside the TV's bytes" : ""); } }
-      e = s->cur.on ? scan_read(s, hi, urg && !s->p2p) : scan_locate(s, now - 4 > 0 ? now - 4 : 0);
+      { static MkvSession *said; if (said != s) { said = s; fprintf(stderr, "[mkv] reading near the playhead itself (%.0f s, up to %.0f s)%s\n", now, hi, tapSeen ? ", beside the TV's bytes" : ""); } }
+      e = curOn ? scan_read(s, hi, urg && !s->p2p) : scan_locate(s, now - 4 > 0 ? now - 4 : 0);
       if (s->dead) break;
-      if (s->jumpAt >= askedAt) { lock(s); prune(s); unlock(s); }
+      lock(s); int jumpedDuring = s->jumpAt >= askedAt; if (jumpedDuring) { s->cur.on = 0; prune(s); } unlock(s);
       if (e && (e == NR_NORANGE || e == NR_HTTP)) { /* a server that will never answer these reads: given up as the index path does, not retried for ever */
         lock(s); int have = 0; for (int k = 0; k < s->nts; k++) have += s->ts[k].n; unlock(s);
         if (!have || ++s->fails > 6) { fallback(s, errname(e)); break; } }
@@ -1082,7 +1094,7 @@ void mkv_select(MkvSession *s, int n) {
 }
 void mkv_set_pos(MkvSession *s, double t, double buffered) {
   if (!s || !(t >= 0)) return;
-  lock(s); int jumped = fabs(t - now_pos(s)) > 20; s->moving = t > s->pos && t - s->pos < 5; s->pos = t; s->posAt = mono(); s->buffered = buffered >= 0 ? buffered : -1;
+  lock(s); int jumped = fabs(t - now_pos(s)) > 20 || (s->pos > 0 && t < s->pos - 4.0); s->moving = t > s->pos && t - s->pos < 5; s->pos = t; s->posAt = mono(); s->buffered = buffered >= 0 ? buffered : -1;
   if (jumped) { s->jumpAt = mono(); s->cur.on = 0; if (s->state == MKV_HARVESTING) prune(s); pthread_cond_signal(&s->cv); }
   unlock(s);
 }

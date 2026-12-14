@@ -54,10 +54,20 @@ static int gMockFailFirstN = 0;        /* first N requests return 503 text/html 
 static int gMockMultiOk = 1;           /* 1: supports upstream multipart/byteranges, 0: replies 200 OK */
 static char gMockCtype[64] = "video/x-matroska";
 static int gChunkDelayUs = 0;
+static int gMockRetryAfter = 0;        /* injects Retry-After: N header on 429/503 */
+static int gMockChunked200 = 0;        /* omits Content-Length on 200 OK */
+static int gMockSilentStallAfter = 0;  /* stalls after N bytes while sending (NULL,0) heartbeats until fresh pipe */
+static int gMockTruncMulti = 0;        /* truncates upstream multipart body mid-stream */
+static int gMockProbeDelayMs = 0;      /* artificial delay on bounded probes */
+static int gMockFail429Count = 0;      /* returns 429 on next N non-init requests */
+static int gMockPerm403AfterInit = 0;  /* returns 403 on non-init requests */
+static int gMockInitSeen = 0;
 static int gPipesAlloc = 0, gPipesFreed = 0;
-static int gPipeCalls = 0, gProdCalls = 0, gMultiUpCalls = 0;
+static int gPipeCalls = 0, gProdCalls = 0, gMultiUpCalls = 0, gPipeFreshCalls = 0;
+static int gTinyRangeCalls = 0, gActiveUpProbes = 0, gPeakUpProbes = 0;
+static long long gUpstreamBytes = 0;
 
-struct NetPipe { int id; };
+struct NetPipe { int id; int fresh; };
 
 static unsigned char pattern_byte(long long off) {
   return (unsigned char)((off * 131LL + (off >> 8) * 17LL + (off >> 16) * 53LL) & 0xFF);
@@ -68,6 +78,9 @@ NetPipe *net_pipe_new(void) {
   if (p) p->id = __atomic_add_fetch(&gPipesAlloc, 1, __ATOMIC_RELAXED);
   return p;
 }
+void net_pipe_fresh(NetPipe *p) {
+  if (p) { p->fresh = 1; __atomic_add_fetch(&gPipeFreshCalls, 1, __ATOMIC_RELAXED); }
+}
 void net_pipe_free(NetPipe *p) {
   if (!p) return;
   __atomic_add_fetch(&gPipesFreed, 1, __ATOMIC_RELAXED);
@@ -76,7 +89,9 @@ void net_pipe_free(NetPipe *p) {
 
 int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
                  NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs) {
-  (void)p; (void)url; (void)stallSec; (void)connectMs;
+  (void)url; (void)stallSec; (void)connectMs;
+  int wasFresh = p ? p->fresh : 0;
+  if (p) p->fresh = 0;
   __atomic_add_fetch(&gPipeCalls, 1, __ATOMIC_RELAXED);
 
   long long fsz = __atomic_load_n(&gFileSize, __ATOMIC_ACQUIRE);
@@ -84,12 +99,35 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
   /* Fault injection: transient 503 text/html on first N attempts */
   int fn = __atomic_load_n(&gMockFailFirstN, __ATOMIC_ACQUIRE);
   if (fn > 0 && __atomic_sub_fetch(&gMockFailFirstN, 1, __ATOMIC_ACQ_REL) >= 0) {
+    char h[128];
     hs("HTTP/1.1 503 Service Unavailable\r\n", ud);
+    int ra = __atomic_load_n(&gMockRetryAfter, __ATOMIC_ACQUIRE);
+    if (ra > 0) { snprintf(h, sizeof h, "Retry-After: %d\r\n", ra); hs(h, ud); }
     hs("Content-Type: text/html\r\n", ud);
     hs("Content-Length: 11\r\n", ud);
     hs("\r\n", ud);
     if (!head && sink) sink((const unsigned char *)"unavailable", 11, ud);
     return 503;
+  }
+
+  /* Post-init fault injections (429 with Retry-After or permanent 403) */
+  if (__atomic_load_n(&gMockInitSeen, __ATOMIC_ACQUIRE)) {
+    int f429 = __atomic_load_n(&gMockFail429Count, __ATOMIC_ACQUIRE);
+    if (f429 > 0 && __atomic_sub_fetch(&gMockFail429Count, 1, __ATOMIC_ACQ_REL) >= 0) {
+      char h[128];
+      hs("HTTP/1.1 429 Too Many Requests\r\n", ud);
+      int ra = __atomic_load_n(&gMockRetryAfter, __ATOMIC_ACQUIRE);
+      if (ra > 0) { snprintf(h, sizeof h, "Retry-After: %d\r\n", ra); hs(h, ud); }
+      hs("Content-Length: 0\r\n", ud);
+      hs("\r\n", ud);
+      return 429;
+    }
+    if (__atomic_load_n(&gMockPerm403AfterInit, __ATOMIC_ACQUIRE)) {
+      hs("HTTP/1.1 403 Forbidden\r\n", ud);
+      hs("Content-Length: 0\r\n", ud);
+      hs("\r\n", ud);
+      return 403;
+    }
   }
 
   /* Detect upstream multi-range header (contains ',') */
@@ -135,9 +173,11 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
     snprintf(h, sizeof h, "Content-Length: %lld\r\n", tot); hs(h, ud);
     hs("\r\n", ud);
     if (head) return 206;
+    int truncM = __atomic_load_n(&gMockTruncMulti, __ATOMIC_ACQUIRE);
     unsigned char chunk[16384];
     for (int i = 0; i < np; i++) {
       if (!sink((const unsigned char *)ph[i], (size_t)phl[i], ud)) return -1;
+      if (truncM) return 0; /* truncated mid-multipart! */
       long long pos = sa[i];
       while (pos <= sb[i]) {
         long long n = sb[i] - pos + 1;
@@ -163,8 +203,17 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
       openEnd = 0;
     }
   }
-  if (openEnd)
+  if (openEnd) {
     __atomic_add_fetch(&gProdCalls, 1, __ATOMIC_RELAXED);
+  } else {
+    if (to - from + 1 < 512 * 1024 && from > 0 && to < fsz - 1)
+      __atomic_add_fetch(&gTinyRangeCalls, 1, __ATOMIC_RELAXED);
+    int curP = __atomic_add_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
+    int prevPeak = __atomic_load_n(&gPeakUpProbes, __ATOMIC_RELAXED);
+    while (curP > prevPeak && !__atomic_compare_exchange_n(&gPeakUpProbes, &prevPeak, curP, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    int pd = __atomic_load_n(&gMockProbeDelayMs, __ATOMIC_ACQUIRE);
+    if (pd > 0) usleep((useconds_t)pd * 1000u);
+  }
   if (to >= fsz) to = fsz - 1;
 
   if (__atomic_load_n(&gMockForce200OnNonZero, __ATOMIC_ACQUIRE) && from > 0) {
@@ -173,7 +222,8 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
     hs("Content-Length: 42\r\n", ud);
     hs("\r\n", ud);
     unsigned char msg[42]; memset(msg, 'x', sizeof msg);
-    if (!head && sink && !sink(msg, sizeof msg, ud)) return -1;
+    if (!head && sink && !sink(msg, sizeof msg, ud)) { if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL); return -1; }
+    if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
     return 200;
   }
 
@@ -183,13 +233,26 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
     snprintf(h, sizeof h, "HTTP/1.1 %d Error\r\n", st); hs(h, ud);
     hs("Content-Length: 0\r\n", ud);
     hs("\r\n", ud);
+    if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
     return st;
+  }
+  if (fsz <= 0) {
+    hs("HTTP/1.1 200 OK\r\n", ud);
+    snprintf(h, sizeof h, "Content-Type: %s\r\n", gMockCtype); hs(h, ud);
+    hs("Content-Length: 0\r\n", ud);
+    hs("\r\n", ud);
+    if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
+    return 200;
   }
   if (st == 200) {
     from = 0; to = fsz - 1;
     hs("HTTP/1.1 200 OK\r\n", ud);
     snprintf(h, sizeof h, "Content-Type: %s\r\n", gMockCtype); hs(h, ud);
-    snprintf(h, sizeof h, "Content-Length: %lld\r\n", fsz); hs(h, ud);
+    if (!__atomic_load_n(&gMockChunked200, __ATOMIC_ACQUIRE)) {
+      snprintf(h, sizeof h, "Content-Length: %lld\r\n", fsz); hs(h, ud);
+    } else {
+      hs("Transfer-Encoding: chunked\r\n", ud);
+    }
     hs("\r\n", ud);
   } else {
     long long crFrom = __atomic_load_n(&gMockWrongCR, __ATOMIC_ACQUIRE) ? 0 : from;
@@ -202,23 +265,38 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head,
     snprintf(h, sizeof h, "Content-Length: %lld\r\n", to - from + 1); hs(h, ud);
     hs("\r\n", ud);
   }
-  if (head) return st;
+  __atomic_store_n(&gMockInitSeen, 1, __ATOMIC_RELEASE);
+  if (head) { if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL); return st; }
 
   int dropAt = __atomic_load_n(&gMockDropAfter, __ATOMIC_ACQUIRE);
+  int stallAt = __atomic_load_n(&gMockSilentStallAfter, __ATOMIC_ACQUIRE);
   unsigned char chunk[32768];
   long long pos = from, sent = 0;
   while (pos <= to) {
     long long n = to - pos + 1;
     if (n > (long long)sizeof chunk) n = (long long)sizeof chunk;
     if (dropAt > 0 && sent + n > dropAt) n = dropAt - sent;
-    if (n <= 0) return 0; /* simulated TCP drop */
+    if (stallAt > 0 && !wasFresh && sent + n > stallAt) n = stallAt - sent;
+    if (n <= 0) {
+      if (stallAt > 0 && !wasFresh) {
+        /* Simulate silent upstream hang: pump (NULL,0) progress heartbeats every 50 ms until aborted! */
+        for (int q = 0; q < 200; q++) {
+          if (!sink(NULL, 0, ud)) { if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL); return -1; }
+          usleep(50000);
+        }
+      }
+      if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
+      return 0; /* simulated TCP drop */
+    }
     for (long long i = 0; i < n; i++) chunk[i] = pattern_byte(pos + i);
-    if (!sink(chunk, (size_t)n, ud)) return -1;
+    if (!sink(chunk, (size_t)n, ud)) { if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL); return -1; }
     pos += n; sent += n;
-    if (dropAt > 0 && sent >= dropAt) return 0;
+    __atomic_add_fetch(&gUpstreamBytes, n, __ATOMIC_RELAXED);
+    if (dropAt > 0 && sent >= dropAt) { if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL); return 0; }
     int d = __atomic_load_n(&gChunkDelayUs, __ATOMIC_ACQUIRE);
     if (d > 0) usleep((useconds_t)d);
   }
+  if (!openEnd) __atomic_sub_fetch(&gActiveUpProbes, 1, __ATOMIC_ACQ_REL);
   return st;
 }
 
@@ -318,13 +396,29 @@ static void reset_mocks(void) {
   __atomic_store_n(&gMockFailFirstN, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&gMockMultiOk, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&gChunkDelayUs, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockRetryAfter, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockChunked200, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockSilentStallAfter, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockTruncMulti, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockProbeDelayMs, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockFail429Count, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockPerm403AfterInit, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockInitSeen, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&gWifi, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&gPipeCalls, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&gProdCalls, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&gMultiUpCalls, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gPipeFreshCalls, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gTinyRangeCalls, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gActiveUpProbes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gPeakUpProbes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&gUpstreamBytes, 0, __ATOMIC_RELEASE);
   gVcMobile = 0;
+  gTestBudgetMb = -1;
   snprintf(gVcMode, sizeof gVcMode, "smart");
   snprintf(gMockCtype, sizeof gMockCtype, "video/x-matroska");
+  vcache_set_background(0);
+  vcache_on_network_change(1, 1);
 }
 
 static void wait_all_pipes_freed(void) {
@@ -682,31 +776,38 @@ static void test_upstream_protocol_edge_cases(void) {
   free(r.body);
   vcache_close();
 
-  /* (d) Mobile-data on 200 OK server MUST still cap at VC_MOBILE_STEP (8 MB)! */
+  /* (d) Non-Range (200 OK) server on metered mobile data fails init fast (502 -> clean direct fallback, no 8 MB guillotine!) */
   reset_mocks();
+  __atomic_store_n(&gFileSize, 32LL * VC_MB, __ATOMIC_RELEASE);
   __atomic_store_n(&gMockStatus, 200, __ATOMIC_RELEASE);
   __atomic_store_n(&gWifi, 0, __ATOMIC_RELEASE);
+  vcache_on_network_change(1, 0);
   gVcMobile = 0;
   CHECK("open 200 OK server on mobile data",
         vcache_open("https://cdn.example.com/mobile200.mkv", NULL, 0, url, sizeof url));
-  usleep(250000);
-  VcacheStats st;
-  CHECK("mobile data caps even 200 OK server at VC_MOBILE_STEP (8 MB)",
-        vcache_stats(&st) && st.cached == VC_MOBILE_STEP && !st.complete);
+  CHECK("non-Range 200 OK server on mobile data fails init cleanly with 502 fallback",
+        http_req(url, "GET", NULL, &r) && r.status == 502);
+  free(r.body);
   vcache_close();
 
   /* (e) Mobile-data normal 206 + live toggle videoCacheMobile=1 resumes to 100% */
   reset_mocks();
+  __atomic_store_n(&gFileSize, 32LL * VC_MB, __ATOMIC_RELEASE);
   __atomic_store_n(&gWifi, 0, __ATOMIC_RELEASE);
+  vcache_on_network_change(1, 0);
   gVcMobile = 0;
   CHECK("open 206 server on mobile data",
         vcache_open("https://cdn.example.com/mobile206.mkv", NULL, 0, url, sizeof url));
-  usleep(250000);
-  CHECK("mobile data pauses after 8 MB step with pausedMobile == 1",
+  VcacheStats st;
+  for (int i = 0; i < 60; i++) {
+    if (vcache_stats(&st) && st.pausedMobile) break;
+    usleep(20000);
+  }
+  CHECK("mobile data pauses after 16 MB step with pausedMobile == 1",
         vcache_stats(&st) && st.pausedMobile == 1 && st.cached == VC_MOBILE_STEP && !st.complete);
   gVcMobile = 1;
   vcache_settings_changed();
-  for (int i = 0; i < 60; i++) {
+  for (int i = 0; i < 80; i++) {
     if (vcache_stats(&st) && st.complete) break;
     usleep(30000);
   }
@@ -853,16 +954,901 @@ static void test_eviction_toctou_and_pivot_stress(void) {
   CHECK("10x rapid vcache_open/vcache_close churn completes cleanly", churnOk);
 }
 
+/* ---- helpers for streaming / latency benchmarks ---- */
+static int connect_loopback(int port, int rcvBuf) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  if (rcvBuf > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof rcvBuf);
+  struct timeval tv = { 10, 0 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons((unsigned short)port);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { close(fd); return -1; }
+  return fd;
+}
+
+static int read_http_headers(int fd, char *hdrOut, size_t hdrCap, int *statusOut, unsigned char *leftBuf, size_t leftCap, size_t *leftLen) {
+  size_t tot = 0;
+  char raw[4096];
+  unsigned char *sep = NULL;
+  while (tot < sizeof raw - 1) {
+    ssize_t k = recv(fd, raw + tot, sizeof raw - 1 - tot, 0);
+    if (k <= 0) { if (k < 0 && errno == EINTR) continue; return 0; }
+    tot += (size_t)k;
+    raw[tot] = 0;
+    sep = memmem(raw, tot, "\r\n\r\n", 4);
+    if (sep) break;
+  }
+  if (!sep) return 0;
+  size_t hl = (size_t)((char *)sep - raw);
+  if (hl >= hdrCap) hl = hdrCap - 1;
+  memcpy(hdrOut, raw, hl);
+  hdrOut[hl] = 0;
+  *statusOut = 0;
+  sscanf(hdrOut, "HTTP/%*s %d", statusOut);
+  size_t rem = tot - (size_t)((char *)sep + 4 - raw);
+  if (rem > leftCap) rem = leftCap;
+  if (rem > 0) memcpy(leftBuf, sep + 4, rem);
+  *leftLen = rem;
+  return 1;
+}
+
+static int cmp_dbl(const void *a, const void *b) {
+  double da = *(const double *)a, db = *(const double *)b;
+  return da < db ? -1 : da > db ? 1 : 0;
+}
+
+/* ---- T1: Paused/slow consumer backpressure (cached + passthrough) & fast close teardown ---- */
+static void test_t1_pause_backpressure_and_teardown(void) {
+  char url[512];
+  int port = 0; char path[256] = "";
+
+  /* (a) Cached playback with 2.2 s mid-stream consumer pause */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 12LL * VC_MB, __ATOMIC_RELEASE);
+  CHECK("T1a: open for cached pause-backpressure test",
+        vcache_open("https://cdn.example.com/t1a.mkv", NULL, 0, url, sizeof url));
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd = connect_loopback(port, 32768);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", path);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long pos = 0;
+    if (ok && ll > 0) { ok = verify_bytes(left, 0, ll); pos += (long long)ll; }
+    int pausedOnce = 0;
+    while (ok && pos < 12LL * VC_MB) {
+      if (!pausedOnce && pos >= 2 * VC_MB) { pausedOnce = 1; usleep(2200000); } /* simulate 2.2 s user pause with full TCP send buf */
+      ssize_t k = recv(fd, buf, sizeof buf, 0);
+      if (k <= 0) { if (k < 0 && errno == EINTR) continue; ok = 0; break; }
+      if (!verify_bytes(buf, pos, (size_t)k)) { ok = 0; break; }
+      pos += (long long)k;
+    }
+    if (fd >= 0) close(fd);
+    CHECK("T1a: cached stream survives 2.2 s pause and delivers all 12 MB bit-exact", ok && pos == 12LL * VC_MB);
+  }
+  vcache_close();
+
+  /* (b) Passthrough (videoCache=off mid-stream) survives 2.2 s consumer pause! */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 12LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 300, __ATOMIC_RELEASE);
+  CHECK("T1b: open for passthrough pause test",
+        vcache_open("https://cdn.example.com/t1b.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size > 0) break; usleep(15000); }
+  snprintf(gVcMode, sizeof gVcMode, "off");
+  vcache_settings_changed();
+  usleep(80000);
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd = connect_loopback(port, 32768);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    long long startOff = 4 * VC_MB;
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, startOff);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long pos = startOff;
+    if (ok && ll > 0) { ok = verify_bytes(left, pos, ll); pos += (long long)ll; }
+    int pausedOnce = 0;
+    while (ok && pos < 12LL * VC_MB) {
+      if (!pausedOnce && pos >= 6 * VC_MB) { pausedOnce = 1; usleep(2200000); }
+      ssize_t k = recv(fd, buf, sizeof buf, 0);
+      if (k <= 0) { if (k < 0 && errno == EINTR) continue; ok = 0; break; }
+      if (!verify_bytes(buf, pos, (size_t)k)) { ok = 0; break; }
+      pos += (long long)k;
+    }
+    if (fd >= 0) close(fd);
+    CHECK("T1b: passthrough playback survives 2.2 s pause and delivers 8 MB bit-exact", ok && pos == 12LL * VC_MB);
+  }
+  vcache_close();
+
+  /* (c) vcache_close() while slow consumer is completely blocked in send() finishes < 500 ms */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16LL * VC_MB, __ATOMIC_RELEASE);
+  CHECK("T1c: open for blocked-consumer teardown test",
+        vcache_open("https://cdn.example.com/t1c.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 60; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.complete) break; usleep(20000); }
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd = connect_loopback(port, 16384);
+    char req[512];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", path);
+    send_all(fd, req, (size_t)rl);
+    usleep(120000); /* server fills kernel send buffer and blocks in send_all_ex */
+    double t0 = mono_s();
+    vcache_close();
+    double closeMs = (mono_s() - t0) * 1000.0;
+    for (int i = 0; i < 40 && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) > 0; i++) usleep(25000);
+    double drainMs = (mono_s() - t0) * 1000.0;
+    if (fd >= 0) close(fd);
+    CHECK("T1c: vcache_close() returns < 500 ms and blocked client_thread exits <= 600 ms",
+          closeMs < 500.0 && drainMs < 600.0 && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) == 0);
+  }
+}
+
+/* ---- T2: Sliding-window rolling eviction across 64 MB / 24 MB budget (0 thrash, 0 micro-Range storm) ---- */
+static void test_t2_sliding_window_rolling_eviction_no_thrash(void) {
+  reset_mocks();
+  long long fsz = 64LL * VC_MB;
+  __atomic_store_n(&gFileSize, fsz, __ATOMIC_RELEASE);
+  gTestBudgetMb = 24; /* real sliding-window 24 MB budget right from vcache_open() */
+  char url[512];
+  CHECK("T2: open 64 MB file for sliding-window eviction test",
+        vcache_open("https://cdn.example.com/t2_rolling.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == fsz) break; usleep(15000); }
+
+  int canP = 0;
+  pthread_mutex_lock(&gMu);
+  if (gCur) {
+    pthread_mutex_lock(&gCur->mu);
+    canP = gCur->canPunch;
+    pthread_mutex_unlock(&gCur->mu);
+  }
+  pthread_mutex_unlock(&gMu);
+
+  if (canP) {
+    int port = 0; char path[256] = "";
+    parse_url_port_path(url, &port, path, sizeof path);
+    int fd = connect_loopback(port, 262144);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[131072];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", path);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long pos = 0, maxCached = 0;
+    double maxGapMs = 0, lastAt = mono_s();
+    if (ok && ll > 0) { ok = verify_bytes(left, 0, ll); pos += (long long)ll; }
+    while (ok && pos < fsz) {
+      ssize_t k = recv(fd, buf, sizeof buf, 0);
+      if (k <= 0) { if (k < 0 && errno == EINTR) continue; ok = 0; break; }
+      double now = mono_s();
+      double gap = (now - lastAt) * 1000.0;
+      if (gap > maxGapMs) maxGapMs = gap;
+      lastAt = now;
+      if (!verify_bytes(buf, pos, (size_t)k)) { ok = 0; break; }
+      pos += (long long)k;
+      if ((pos & ((2 * VC_MB) - 1)) == 0) {
+        VcacheStats vs;
+        if (vcache_stats(&vs) && vs.cached > maxCached) maxCached = vs.cached;
+        usleep(12000); /* pace slightly so producer runs sliding-window evictions */
+      }
+    }
+    if (fd >= 0) close(fd);
+    long long upBytes = __atomic_load_n(&gUpstreamBytes, __ATOMIC_ACQUIRE);
+    int tinyR = __atomic_load_n(&gTinyRangeCalls, __ATOMIC_ACQUIRE);
+    printf("     T2 metrics: upBytes=%.1f MB / %.1f MB (%.2fx), maxCached=%.1f MB, maxGap=%.1f ms, tinyRanges=%d\n",
+           upBytes / (double)VC_MB, fsz / (double)VC_MB, (double)upBytes / (double)fsz,
+           maxCached / (double)VC_MB, maxGapMs, tinyR);
+    CHECK("T2: continuous 64 MB playback over 24 MB budget is 100% bit-exact", ok && pos == fsz);
+    CHECK("T2: ZERO forward-eviction thrash (upstream <= 1.25x file size) & 0 micro-Range storm",
+          upBytes <= (long long)(fsz * 1.25) && tinyR <= 2);
+    CHECK("T2: storage stayed bounded near 24 MB budget & max delivery gap < 300 ms",
+          maxCached <= 30LL * VC_MB && maxGapMs < 300.0);
+    /* Verify head & tail preserved on disk with 0 extra network calls */
+    int callsBefore = __atomic_load_n(&gPipeCalls, __ATOMIC_ACQUIRE);
+    HttpResp r;
+    CHECK("T2: head [0, 64 KB) preserved on disk after rolling eviction",
+          http_req(url, "GET", "bytes=0-65535", &r) && r.status == 206 && r.len == 65536
+          && verify_bytes(r.body, 0, 65536) && __atomic_load_n(&gPipeCalls, __ATOMIC_ACQUIRE) == callsBefore);
+    free(r.body);
+    CHECK("T2: tail [63 MB, 63 MB + 64 KB) preserved on disk after rolling eviction",
+          http_req(url, "GET", "bytes=66060288-66125823", &r) && r.status == 206 && r.len == 65536
+          && verify_bytes(r.body, 66060288, 65536) && __atomic_load_n(&gPipeCalls, __ATOMIC_ACQUIRE) == callsBefore);
+    free(r.body);
+  }
+  vcache_close();
+}
+
+/* ---- T3: Overlapping stale Conn 1 + active Conn 2 (leadCid) & open-ended EOF tail probe ---- */
+static void test_t3_overlapping_conns_and_eof_tail_probe(void) {
+  char url[512];
+  int port = 0; char path[256] = "";
+
+  /* (a) Open-ended EOF tail probe MUST NOT abort/pivot stream_worker! */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 400, __ATOMIC_RELEASE);
+  CHECK("T3a: open for open-ended EOF tail probe test",
+        vcache_open("https://cdn.example.com/t3_tail.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == 16LL * VC_MB) break; usleep(15000); }
+  HttpResp r;
+  /* Last 1 MB open-ended request (just like libVLC reading MKV Cues / MP4 moov at EOF!) */
+  CHECK("T3a: open-ended EOF tail probe [15 MB, 16 MB) succeeds bit-exact",
+        http_req(url, "GET", "bytes=15728640-", &r) && r.status == 206
+        && r.len == (size_t)VC_MB && verify_bytes(r.body, 15728640, r.len));
+  free(r.body);
+  for (int i = 0; i < 160; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.complete) break; usleep(30000); }
+  CHECK("T3a: open-ended EOF tail probe did NOT interrupt stream_worker (gProdCalls == 1)",
+        __atomic_load_n(&gProdCalls, __ATOMIC_ACQUIRE) == 1);
+  vcache_close();
+
+  /* (b) Stale Conn 1 + active Conn 2 overlap: Conn 1 must NOT clobber Conn 2's playPos/wantPos */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 300, __ATOMIC_RELEASE);
+  CHECK("T3b: open for overlapping stale-connection leadCid test",
+        vcache_open("https://cdn.example.com/t3_lead.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.cached >= VC_MB) break; usleep(15000); }
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd1 = connect_loopback(port, 65536);
+    int fd2 = -1;
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int st = 0; size_t ll = 0;
+    int rl1 = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n", path);
+    int ok1 = fd1 >= 0 && send_all(fd1, req, (size_t)rl1) && read_http_headers(fd1, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    usleep(40000);
+
+    /* Conn 2 opens at 10 MB while Conn 1 is STILL open! */
+    fd2 = connect_loopback(port, 65536);
+    long long off2 = 10 * VC_MB;
+    int rl2 = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, off2);
+    int st2 = 0; size_t ll2 = 0;
+    int ok2 = fd2 >= 0 && send_all(fd2, req, (size_t)rl2) && read_http_headers(fd2, hdr, sizeof hdr, &st2, left, sizeof left, &ll2) && st2 == 206;
+
+    /* Read 512 KB from Conn 2, meanwhile read 128 KB from stale Conn 1 */
+    long long got2 = (long long)ll2;
+    if (ok2 && ll2 > 0) ok2 = verify_bytes(left, off2, ll2);
+    while (ok2 && got2 < 512 * 1024) {
+      ssize_t k = recv(fd2, buf, sizeof buf, 0);
+      if (k <= 0) { ok2 = 0; break; }
+      if (!verify_bytes(buf, off2 + got2, (size_t)k)) { ok2 = 0; break; }
+      got2 += (long long)k;
+    }
+    /* Stale Conn 1 reads one chunk while Conn 2 is active */
+    if (ok1) (void)recv(fd1, buf, sizeof buf, 0);
+
+    long long playPosNow = -1;
+    pthread_mutex_lock(&gMu);
+    if (gCur) { pthread_mutex_lock(&gCur->mu); playPosNow = gCur->playPos; pthread_mutex_unlock(&gCur->mu); }
+    pthread_mutex_unlock(&gMu);
+
+    if (fd1 >= 0) close(fd1);
+    if (fd2 >= 0) close(fd2);
+    CHECK("T3b: stale Conn 1 does NOT clobber active Conn 2 playPos (stays >= 10 MB)",
+          ok1 && ok2 && playPosNow >= off2);
+  }
+  vcache_close();
+}
+
+/* ---- T4: Seekprev burst, Batch 1 nb=2 multiOk detection, truncated multipart, starvation 503 gate ---- */
+typedef struct { char url[512]; char range[64]; int status; size_t len; } ProbeJob;
+static void *probe_worker_fn(void *arg) {
+  ProbeJob *j = arg;
+  HttpResp r;
+  if (http_req(j->url, "GET", j->range, &r)) { j->status = r.status; j->len = r.len; free(r.body); }
+  return NULL;
+}
+
+static void test_t4_seekprev_burst_multipart_and_starvation_gate(void) {
+  char url[512];
+  HttpResp r;
+
+  /* (a) Batch 1 (nb=2) non-multipart detection latches multiOk == 0 -> Batch 2 makes 0 upstream calls */
+  reset_mocks();
+  __atomic_store_n(&gChunkDelayUs, 500, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockMultiOk, 0, __ATOMIC_RELEASE);
+  CHECK("T4a: open for Batch 1 nb=2 multipart detection test",
+        vcache_open("https://cdn.example.com/t4_multi.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size > 0) break; usleep(15000); }
+  __atomic_store_n(&gMultiUpCalls, 0, __ATOMIC_RELEASE);
+  CHECK("T4a: 2-part uncached multipart on non-multipart upstream returns 501 on Batch 1",
+        http_req(url, "GET", "bytes=10000000-10001023, 12000000-12001023", &r) && r.status == 501);
+  free(r.body);
+  int upAfter1 = __atomic_load_n(&gMultiUpCalls, __ATOMIC_ACQUIRE);
+  CHECK("T4a: second 2-part multipart returns 501 immediately (latched multiOk=0, 0 extra upstream RTTs)",
+        http_req(url, "GET", "bytes=11000000-11001023, 13000000-13001023", &r) && r.status == 501
+        && __atomic_load_n(&gMultiUpCalls, __ATOMIC_ACQUIRE) == upAfter1);
+  free(r.body);
+  vcache_close();
+
+  /* (b) Truncated upstream multipart on persistent keep-alive socket closes cleanly (no framing deadlock) */
+  reset_mocks();
+  __atomic_store_n(&gChunkDelayUs, 500, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockTruncMulti, 1, __ATOMIC_RELEASE);
+  CHECK("T4b: open for truncated multipart keep-alive test",
+        vcache_open("https://cdn.example.com/t4_trunc.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size > 0) break; usleep(15000); }
+  {
+    int port = 0; char path[256] = "";
+    parse_url_port_path(url, &port, path, sizeof path);
+    int fd = connect_loopback(port, 65536);
+    char req[512];
+    int rl = snprintf(req, sizeof req,
+      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10000000-10004095, 11000000-11004095, 12000000-12004095, 13000000-13004095, 14000000-14004095\r\nConnection: keep-alive\r\n\r\n",
+      path);
+    double t0 = mono_s();
+    send_all(fd, req, (size_t)rl);
+    char buf[4096];
+    ssize_t k;
+    do { k = recv(fd, buf, sizeof buf, 0); } while (k > 0 || (k < 0 && errno == EINTR));
+    double elapsed = (mono_s() - t0) * 1000.0;
+    close(fd);
+    CHECK("T4b: truncated multipart closes keep-alive socket cleanly in < 1 s (no framing deadlock)",
+          k == 0 && elapsed < 1000.0);
+  }
+  vcache_close();
+
+  /* (c) Upstream probe concurrency cap (<= VC_MAX_UP_PROBES) & waiter-starvation shedding (503) */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 32LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 500, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockProbeDelayMs, 150, __ATOMIC_RELEASE);
+  CHECK("T4c: open for probe concurrency cap + starvation shedding test",
+        vcache_open("https://cdn.example.com/t4_gate.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == 32LL * VC_MB) break; usleep(15000); }
+  {
+    /* Launch 6 concurrent interior uncached probes (with no starving reader): peak active <= VC_MAX_UP_PROBES */
+    ProbeJob jobs[6]; pthread_t th[6];
+    for (int i = 0; i < 6; i++) {
+      snprintf(jobs[i].url, sizeof jobs[i].url, "%s", url);
+      long long off = (long long)(10 + i * 2) * VC_MB;
+      snprintf(jobs[i].range, sizeof jobs[i].range, "bytes=%lld-%lld", off, off + 65535);
+      jobs[i].status = 0; jobs[i].len = 0;
+      pthread_create(&th[i], NULL, probe_worker_fn, &jobs[i]);
+    }
+    for (int i = 0; i < 6; i++) pthread_join(th[i], NULL);
+    int peak = __atomic_load_n(&gPeakUpProbes, __ATOMIC_ACQUIRE);
+    int okCnt = 0;
+    for (int i = 0; i < 6; i++) if (jobs[i].status == 206 && jobs[i].len == 65536) okCnt++;
+    CHECK("T4c: 6 concurrent uncached probes stay serialized <= VC_MAX_UP_PROBES (2) and all succeed",
+          peak <= VC_MAX_UP_PROBES && okCnt == 6);
+
+    /* Simulate active waiter starvation: interior background probe MUST shed with 503, small head probe still passes! */
+    pthread_mutex_lock(&gMu);
+    if (gCur) __atomic_add_fetch(&gCur->waiters, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&gMu);
+    CHECK("T4c: interior uncached probe sheds with 503 while main playback is starving",
+          http_req(url, "GET", "bytes=20971520-21037055", &r) && r.status == 503);
+    free(r.body);
+    CHECK("T4c: small metadata probe near head STILL succeeds during waiter starvation",
+          http_req(url, "GET", "bytes=0-32767", &r) && r.status == 206 && r.len == 32768);
+    free(r.body);
+    pthread_mutex_lock(&gMu);
+    if (gCur) __atomic_sub_fetch(&gCur->waiters, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&gMu);
+  }
+  vcache_close();
+}
+
+/* ---- T5: Mid-stream drops, REAL backoff timing (+ Retry-After), 5 s waiter-stall recycle, permanent 403 ---- */
+static void test_t5_upstream_faults_real_backoff_and_stall_recycle(void) {
+  char url[512];
+  HttpResp r;
+
+  /* (a) Mid-stream TCP drops recover automatically to 100% */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 8LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockDropAfter, 2 * (int)VC_MB, __ATOMIC_RELEASE);
+  CHECK("T5a: open for repeated TCP drop recovery test",
+        vcache_open("https://cdn.example.com/t5_drop.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 80; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.complete) break; usleep(25000); }
+  CHECK("T5a: repeated 2 MB TCP drops recover seamlessly to 100% bit-exact",
+        http_req(url, "GET", NULL, &r) && r.status == 200 && r.len == (size_t)(8LL * VC_MB) && verify_bytes(r.body, 0, r.len));
+  free(r.body);
+  vcache_close();
+
+  /* (b) Transient 429 + Retry-After: 1 enforces REAL wall-clock backoff (NEVER < 1 ms storm!) even with waiting reader */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 8LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockDropAfter, 1 * (int)VC_MB, __ATOMIC_RELEASE); /* force second producer request */
+  __atomic_store_n(&gMockFail429Count, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockRetryAfter, 1, __ATOMIC_RELEASE);
+  CHECK("T5b: open for real-wall-clock 429 Retry-After backoff test",
+        vcache_open("https://cdn.example.com/t5_429.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.cached >= VC_MB) break; usleep(15000); }
+  __atomic_store_n(&gMockDropAfter, 0, __ATOMIC_RELEASE);
+  double t0 = mono_s();
+  CHECK("T5b: main reader waits through real Retry-After=1 s backoff (not <1 ms 502 storm!) and gets all 8 MB",
+        http_req(url, "GET", "bytes=0-", &r) && r.status == 206 && r.len == (size_t)(8LL * VC_MB) && verify_bytes(r.body, 0, r.len));
+  double elapsedMs = (mono_s() - t0) * 1000.0;
+  free(r.body);
+  CHECK("T5b: Retry-After=1 s actually slept >= 800 ms (no broken-backoff burst)", elapsedMs >= 800.0);
+  vcache_close();
+
+  /* (c) Permanent 403 mid-stream stops producer cleanly and unblocks waiting reader promptly */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 8LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockDropAfter, 1 * (int)VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockPerm403AfterInit, 1, __ATOMIC_RELEASE);
+  CHECK("T5c: open for permanent 403 mid-stream test",
+        vcache_open("https://cdn.example.com/t5_403.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.cached >= VC_MB) break; usleep(15000); }
+  double t403 = mono_s();
+  CHECK("T5c: permanent 403 stops producer and unblocks waiting reader with 502 in < 1.5 s",
+        http_req(url, "GET", "bytes=4194304-", &r) && r.status == 502 && (mono_s() - t403) < 1.5);
+  free(r.body);
+  vcache_close();
+
+  /* (d) 5 s silent upstream hang while reader waits -> waiter-stall recycle calls net_pipe_fresh() & recovers! */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 4LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockSilentStallAfter, 1 * (int)VC_MB, __ATOMIC_RELEASE);
+  CHECK("T5d: open for 5 s silent upstream stall recycle test",
+        vcache_open("https://cdn.example.com/t5_stall.mkv", NULL, 0, url, sizeof url));
+  double ts0 = mono_s();
+  CHECK("T5d: waiter-stall recycle forces fresh TCP socket after 5 s and delivers all 4 MB bit-exact",
+        http_req(url, "GET", "bytes=0-", &r) && r.status == 206 && r.len == (size_t)(4LL * VC_MB)
+        && verify_bytes(r.body, 0, r.len)
+        && __atomic_load_n(&gPipeFreshCalls, __ATOMIC_ACQUIRE) >= 1
+        && (mono_s() - ts0) >= 4.5 && (mono_s() - ts0) < 9.0);
+  free(r.body);
+  vcache_close();
+}
+
+/* ---- T6: Seek latency SLAs (cached p95, uncached p95, chase without pivot) ---- */
+static void test_t6_seek_latency_slas(void) {
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 24LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 250, __ATOMIC_RELEASE);
+  char url[512];
+  CHECK("T6: open 24 MB file for seek latency SLA benchmarks",
+        vcache_open("https://cdn.example.com/t6_sla.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 120; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.cached >= 10 * VC_MB) break; usleep(20000); }
+
+  /* 20 cached seeks -> measure TTFB (header + first 64 KB) */
+  int port = 0; char path[256] = "";
+  parse_url_port_path(url, &port, path, sizeof path);
+  double cachedMs[20];
+  int cachedOk = 1;
+  for (int i = 0; i < 20; i++) {
+    long long off = (long long)(i % 8) * VC_MB;
+    double t0 = mono_s();
+    int fd = connect_loopback(port, 65536);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, off);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long got = (long long)ll;
+    if (ok && ll > 0) ok = verify_bytes(left, off, ll);
+    while (ok && got < 65536) {
+      ssize_t k = recv(fd, buf, (size_t)(65536 - got), 0);
+      if (k <= 0) { ok = 0; break; }
+      if (!verify_bytes(buf, off + got, (size_t)k)) { ok = 0; break; }
+      got += (long long)k;
+    }
+    cachedMs[i] = (mono_s() - t0) * 1000.0;
+    if (fd >= 0) close(fd);
+    if (!ok) cachedOk = 0;
+  }
+  qsort(cachedMs, 20, sizeof(double), cmp_dbl);
+  printf("     T6 cached seek TTFB: p50=%.2f ms, p95=%.2f ms, max=%.2f ms\n", cachedMs[10], cachedMs[18], cachedMs[19]);
+  CHECK("T6: 20 cached seeks during active fill have p95 TTFB < 15 ms", cachedOk && cachedMs[18] < 15.0);
+
+  /* 6 uncached seeks -> measure TTFB */
+  double uncachedMs[6];
+  int uncachedOk = 1;
+  __atomic_store_n(&gChunkDelayUs, 50, __ATOMIC_RELEASE);
+  for (int i = 0; i < 6; i++) {
+    long long off = (long long)(17 + i) * VC_MB;
+    double t0 = mono_s();
+    int fd = connect_loopback(port, 65536);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, off);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long got = (long long)ll;
+    if (ok && ll > 0) ok = verify_bytes(left, off, ll);
+    while (ok && got < 32768) {
+      ssize_t k = recv(fd, buf, (size_t)(32768 - got), 0);
+      if (k <= 0) { ok = 0; break; }
+      if (!verify_bytes(buf, off + got, (size_t)k)) { ok = 0; break; }
+      got += (long long)k;
+    }
+    uncachedMs[i] = (mono_s() - t0) * 1000.0;
+    if (fd >= 0) close(fd);
+    if (!ok) uncachedOk = 0;
+  }
+  qsort(uncachedMs, 6, sizeof(double), cmp_dbl);
+  printf("     T6 uncached seek TTFB: p50=%.2f ms, max=%.2f ms\n", uncachedMs[3], uncachedMs[5]);
+  CHECK("T6: 6 uncached seeks have p50 TTFB < 80 ms and max < 200 ms", uncachedOk && uncachedMs[3] < 80.0 && uncachedMs[5] < 200.0);
+  vcache_close();
+
+  /* Chase within VC_CHASE_B (1 MB ahead of active producer) -> ZERO pivot! */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 600, __ATOMIC_RELEASE);
+  CHECK("T6: open for chase-no-pivot test",
+        vcache_open("https://cdn.example.com/t6_chase.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.cached >= VC_MB) break; usleep(15000); }
+  VcacheStats vs0; vcache_stats(&vs0);
+  long long chaseOff = vs0.cached + 512 * 1024;
+  int prodBefore = __atomic_load_n(&gProdCalls, __ATOMIC_ACQUIRE);
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd = connect_loopback(port, 65536);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, chaseOff);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long got = (long long)ll;
+    if (ok && ll > 0) ok = verify_bytes(left, chaseOff, ll);
+    while (ok && got < 65536) {
+      ssize_t k = recv(fd, buf, (size_t)(65536 - got), 0);
+      if (k <= 0) { ok = 0; break; }
+      if (!verify_bytes(buf, chaseOff + got, (size_t)k)) { ok = 0; break; }
+      got += (long long)k;
+    }
+    if (fd >= 0) close(fd);
+    CHECK("T6: forward seek 512 KB ahead chases producer with ZERO extra pivot",
+          ok && __atomic_load_n(&gProdCalls, __ATOMIC_ACQUIRE) == prodBefore);
+  }
+  vcache_close();
+}
+
+/* ---- T7: Rapid 60-seek storm (40 aborted scrubs + 20 settled verifies) ---- */
+static void test_t7_rapid_60_seek_storm(void) {
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 32LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 150, __ATOMIC_RELEASE);
+  char url[512];
+  CHECK("T7: open 32 MB file for 60-seek storm",
+        vcache_open("https://cdn.example.com/t7_storm.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == 32LL * VC_MB) break; usleep(15000); }
+
+  int port = 0; char path[256] = "";
+  parse_url_port_path(url, &port, path, sizeof path);
+
+  /* 40 rapid overlapping aborted scrubs */
+  for (int i = 0; i < 40; i++) {
+    int fd = connect_loopback(port, 32768);
+    if (fd >= 0) {
+      long long off = (long long)((i * 7 + 3) % 28) * VC_MB;
+      char req[512];
+      int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, off);
+      send_all(fd, req, (size_t)rl);
+      usleep(4000);
+      close(fd);
+    }
+  }
+
+  /* 20 settled seeks verifying 128 KB each */
+  int settledOk = 1;
+  for (int i = 0; i < 20; i++) {
+    long long off = (long long)((i * 5 + 1) % 28) * VC_MB + 12345;
+    int fd = connect_loopback(port, 65536);
+    char req[512], hdr[2048]; unsigned char left[4096], buf[65536];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=%lld-\r\nConnection: close\r\n\r\n", path, off);
+    int st = 0; size_t ll = 0;
+    int ok = fd >= 0 && send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == 206;
+    long long got = (long long)ll;
+    if (ok && ll > 0) ok = verify_bytes(left, off, ll);
+    while (ok && got < 131072) {
+      ssize_t k = recv(fd, buf, (size_t)(131072 - got), 0);
+      if (k <= 0) { ok = 0; break; }
+      if (!verify_bytes(buf, off + got, (size_t)k)) { ok = 0; break; }
+      got += (long long)k;
+    }
+    if (fd >= 0) close(fd);
+    if (!ok) settledOk = 0;
+  }
+
+  for (int i = 0; i < 40 && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) > 0; i++) usleep(25000);
+  int waitersNow = -1;
+  long long wantNow = 0;
+  pthread_mutex_lock(&gMu);
+  if (gCur) {
+    pthread_mutex_lock(&gCur->mu);
+    waitersNow = __atomic_load_n(&gCur->waiters, __ATOMIC_ACQUIRE);
+    wantNow = gCur->wantPos;
+    pthread_mutex_unlock(&gCur->mu);
+  }
+  pthread_mutex_unlock(&gMu);
+  CHECK("T7: 40 aborted scrubs + 20 settled seeks leave 0 corrupt bytes, gClients==0, waiters==0, wantPos==-1",
+        settledOk && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) == 0 && waitersNow == 0 && wantNow == -1);
+  vcache_close();
+}
+
+/* ---- T8: Settings (off->on, cap shrink from complete==1), offline roam, background pause ---- */
+static void test_t8_settings_network_bg_transitions(void) {
+  char url[512];
+  VcacheStats vs;
+
+  /* (a) Live off -> on recovery + background pause/resume + offline roam preserves gOnWifi */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 24LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 300, __ATOMIC_RELEASE);
+  CHECK("T8a: open for settings/network/background transition test",
+        vcache_open("https://cdn.example.com/t8_trans.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { if (vcache_stats(&vs) && vs.cached >= 2 * VC_MB) break; usleep(15000); }
+
+  /* Brief offline roam MUST NOT flip gOnWifi to 0! */
+  vcache_on_network_change(0, 0);
+  CHECK("T8a: brief offline roam (online=0) preserves vcache_on_wifi() == 1", vcache_on_wifi() == 1);
+  vcache_on_network_change(1, 0);
+  CHECK("T8a: confirmed cellular (online=1, wifi=0) flips vcache_on_wifi() == 0 immediately", vcache_on_wifi() == 0);
+  vcache_on_network_change(1, 1);
+  CHECK("T8a: confirmed Wi-Fi (online=1, wifi=1) flips vcache_on_wifi() == 1 immediately", vcache_on_wifi() == 1);
+
+  /* Background pause stops producer cleanly, resume finishes to 100% */
+  vcache_set_background(1);
+  usleep(120000);
+  long long bgCached = vcache_stats(&vs) ? vs.cached : -1;
+  usleep(150000);
+  CHECK("T8a: vcache_set_background(1) pauses background producer",
+        vcache_stats(&vs) && vs.cached == bgCached && !vs.complete);
+  vcache_set_background(0);
+
+  /* Live off -> on mid-playback recovers back into disk caching */
+  snprintf(gVcMode, sizeof gVcMode, "off");
+  vcache_settings_changed();
+  usleep(80000);
+  CHECK("T8a: passthrough mode reports vcache_ahead_bytes() == -1", vcache_ahead_bytes() == -1);
+  snprintf(gVcMode, sizeof gVcMode, "smart");
+  vcache_settings_changed();
+  for (int i = 0; i < 160; i++) { if (vcache_stats(&vs) && vs.complete) break; usleep(25000); }
+  CHECK("T8a: live off->on + bg resume reaches 100% complete",
+        vcache_stats(&vs) && vs.complete && vs.cached == 24LL * VC_MB);
+
+  /* Shrink budget while complete == 1 -> proactively trims down! */
+  int canP = 0;
+  pthread_mutex_lock(&gMu);
+  if (gCur) {
+    pthread_mutex_lock(&gCur->mu);
+    canP = gCur->canPunch;
+    gCur->budget = 14LL * VC_MB;
+    gCur->evictResetGen++;
+    pthread_cond_broadcast(&gCur->cv);
+    pthread_mutex_unlock(&gCur->mu);
+  }
+  pthread_mutex_unlock(&gMu);
+  if (canP) {
+    for (int i = 0; i < 60; i++) { if (vcache_stats(&vs) && vs.cached <= 18LL * VC_MB) break; usleep(25000); }
+    CHECK("T8b: shrinking budget while complete == 1 proactively evicts excess",
+          vcache_stats(&vs) && vs.cached <= 18LL * VC_MB);
+  }
+  /* Round 2 A3 regression: low-disk reserve recovery lowers s->budget to prevent wrap-around thrash */
+  {
+    char dir[1024]; cache_dir(dir, sizeof dir);
+    long long fr = free_mb_at(dir);
+    if (fr > 32) {
+      gTestReserveMb = fr - 4; /* only 4 MB above reserve */
+      pthread_mutex_lock(&gMu);
+      if (gCur) {
+        pthread_mutex_lock(&gCur->mu);
+        long long beforeB = gCur->budget = 1024LL * VC_MB;
+        long long cB = gCur->cachedBytes;
+        pthread_mutex_unlock(&gCur->mu);
+        pthread_mutex_unlock(&gMu);
+        clamp_budget_after_low_disk(gCur, dir);
+        pthread_mutex_lock(&gMu);
+        long long afterB = 0;
+        if (gCur) { pthread_mutex_lock(&gCur->mu); afterB = gCur->budget; pthread_mutex_unlock(&gCur->mu); }
+        pthread_mutex_unlock(&gMu);
+        CHECK("T8b: clamp_budget_after_low_disk lowers s->budget to avoid wrap-around thrash",
+              afterB < beforeB && afterB <= cB + 32 * VC_MB);
+      } else {
+        pthread_mutex_unlock(&gMu);
+      }
+      gTestReserveMb = 0;
+    }
+  }
+  vcache_close();
+}
+
+/* ---- T9: Non-Range matrix, keep-alive mixed framing, and VC_MAX_CLIENTS=64 saturation recovery ---- */
+static void test_t9_norange_keepalive_and_client_saturation(void) {
+  char url[512];
+  HttpResp r;
+
+  /* (a) Chunked 200 OK (unknown size) fails init cleanly with 502 */
+  reset_mocks();
+  __atomic_store_n(&gMockStatus, 200, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockChunked200, 1, __ATOMIC_RELEASE);
+  CHECK("T9a: open chunked 200 OK stream",
+        vcache_open("https://cdn.example.com/t9_chunked.mkv", NULL, 0, url, sizeof url));
+  CHECK("T9a: chunked 200 OK (unknown size) fails init cleanly with 502",
+        http_req(url, "GET", NULL, &r) && r.status == 502);
+  free(r.body);
+  vcache_close();
+
+  /* (b) Non-Range server that fits in budget serves 200 OK on bytes=0- and 501 on uncached bytes=12MB- */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockStatus, 200, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 500, __ATOMIC_RELEASE);
+  CHECK("T9b: open non-Range server fitting in budget",
+        vcache_open("https://cdn.example.com/t9_nr.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == 16LL * VC_MB) break; usleep(15000); }
+  CHECK("T9b: uncached non-zero Range on non-Range server returns 501",
+        http_req(url, "GET", "bytes=12582912-", &r) && r.status == 501);
+  free(r.body);
+  CHECK("T9b: bytes=0- on non-Range server returns 200 OK with full exact file",
+        http_req(url, "GET", "bytes=0-", &r) && r.status == 200 && r.len == (size_t)(16LL * VC_MB) && verify_bytes(r.body, 0, r.len));
+  free(r.body);
+  /* Round 2 A4 regression: non-Range passthrough from pos==0 must stream full 8 MB (not cut off at 4 MB!) */
+  vcache_close();
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 8LL * VC_MB, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMockStatus, 200, __ATOMIC_RELEASE);
+  __atomic_store_n(&gChunkDelayUs, 500, __ATOMIC_RELEASE);
+  CHECK("T9b2: open non-Range server for pos==0 passthrough regression",
+        vcache_open("https://cdn.example.com/t9_nr_pass.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.size == 8LL * VC_MB) break; usleep(15000); }
+  snprintf(gVcMode, sizeof gVcMode, "off");
+  vcache_settings_changed();
+  usleep(50000);
+  pthread_mutex_lock(&gMu);
+  if (gCur) { pthread_mutex_lock(&gCur->mu); gCur->nrg = 0; gCur->cachedBytes = 0; gCur->complete = 0; pthread_mutex_unlock(&gCur->mu); }
+  pthread_mutex_unlock(&gMu);
+  CHECK("T9b2: non-Range passthrough at pos==0 delivers full 8 MB bit-exact (no 4 MB cutoff)",
+        http_req(url, "GET", "bytes=0-", &r) && r.status == 200 && r.len == (size_t)(8LL * VC_MB) && verify_bytes(r.body, 0, r.len));
+  free(r.body);
+  vcache_close();
+
+  /* (c) Persistent HTTP/1.1 keep-alive mixed framing (HEAD -> 206 -> 416 -> multipart 206 -> HEAD) */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 4LL * VC_MB, __ATOMIC_RELEASE);
+  CHECK("T9c: open for keep-alive mixed framing + client saturation test",
+        vcache_open("https://cdn.example.com/t9_ka.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 60; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.complete) break; usleep(20000); }
+  int port = 0; char path[256] = "";
+  parse_url_port_path(url, &port, path, sizeof path);
+  {
+    int fd = connect_loopback(port, 65536);
+    int mixOk = fd >= 0;
+    const char *reqs[4] = {
+      "HEAD %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-511\r\nConnection: keep-alive\r\n\r\n",
+      "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=99999999-\r\nConnection: keep-alive\r\n\r\n",
+      "HEAD %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    };
+    int expSt[4] = { 200, 206, 416, 200 };
+    long long expLen[4] = { 0, 512, 0, 0 };
+    for (int i = 0; i < 4 && mixOk; i++) {
+      char req[512], hdr[2048]; unsigned char left[4096], buf[2048];
+      int rl = snprintf(req, sizeof req, reqs[i], path);
+      int st = 0; size_t ll = 0;
+      mixOk = send_all(fd, req, (size_t)rl) && read_http_headers(fd, hdr, sizeof hdr, &st, left, sizeof left, &ll) && st == expSt[i];
+      long long need = expLen[i] - (long long)ll;
+      while (mixOk && need > 0) {
+        ssize_t k = recv(fd, buf, (size_t)(need < (long long)sizeof buf ? need : (long long)sizeof buf), 0);
+        if (k <= 0) { mixOk = 0; break; }
+        need -= (long long)k;
+      }
+    }
+    if (fd >= 0) close(fd);
+    CHECK("T9c: persistent keep-alive socket handles HEAD -> 206 -> 416 -> HEAD cleanly", mixOk);
+  }
+
+  /* (d) VC_MAX_CLIENTS (64) saturation + recovery */
+  {
+    int fds[70];
+    int got503 = 0;
+    for (int i = 0; i < 70; i++) fds[i] = -1;
+    for (int i = 0; i < 66; i++) {
+      fds[i] = connect_loopback(port, 16384);
+      if (fds[i] >= 0) {
+        /* Hold socket open with partial request header so server thread stays occupied */
+        const char *half = "GET /v/";
+        send_all(fds[i], half, strlen(half));
+      }
+    }
+    usleep(80000);
+    /* 67th+ client should hit VC_MAX_CLIENTS and get 503 cleanly */
+    if (http_req(url, "HEAD", NULL, &r)) { if (r.status == 503) got503 = 1; free(r.body); }
+    for (int i = 0; i < 66; i++) if (fds[i] >= 0) close(fds[i]);
+    for (int i = 0; i < 60 && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) > 0; i++) usleep(25000);
+    CHECK("T9d: >64 clients cleanly return 503 and server recovers to 200 after release",
+          got503 && __atomic_load_n(&gClients, __ATOMIC_ACQUIRE) == 0
+          && http_req(url, "HEAD", NULL, &r) && r.status == 200);
+    free(r.body);
+  }
+  vcache_close();
+}
+
+/* ---- T10: Corner cases (url_safe_name dots, tiny/0-byte files, >32 ranges -> 400, helpers) ---- */
+static void test_t10_corner_cases_and_helpers(void) {
+  char nm[128], url[512];
+  HttpResp r;
+
+  url_safe_name("https://example.com/..", nm, sizeof nm);
+  CHECK("T10: url_safe_name rejects '..' traversal", nm[0] == 0);
+  url_safe_name("https://example.com/.hidden.mkv", nm, sizeof nm);
+  CHECK("T10: url_safe_name rejects leading-dot filename", nm[0] == 0);
+  url_safe_name("https://example.com/My.Movie.mkv?token=1", nm, sizeof nm);
+  CHECK("T10: url_safe_name keeps clean basename", !strcmp(nm, "My.Movie.mkv"));
+
+  /* > 32 ranges -> 400 Bad Request */
+  {
+    char bigRg[1024] = "bytes=";
+    size_t o = 6;
+    for (int i = 0; i < 35; i++) o += (size_t)snprintf(bigRg + o, sizeof bigRg - o, "%s%d-%d", i ? "," : "", i * 100, i * 100 + 10);
+    RawRange rr[VC_MAX_PARTS];
+    char hdr[1200];
+    snprintf(hdr, sizeof hdr, "GET /v/1 HTTP/1.1\r\nRange: %s\r\n\r\n", bigRg);
+    CHECK("T10: >32 ranges in Range header returns -1 (400 Bad Request)", parse_ranges(hdr, rr, VC_MAX_PARTS) == -1);
+  }
+
+  /* 0-byte file -> initFail -> 502 */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 0, __ATOMIC_RELEASE);
+  CHECK("T10: open 0-byte file", vcache_open("https://cdn.example.com/empty.mkv", NULL, 0, url, sizeof url));
+  CHECK("T10: 0-byte file fails init cleanly with 502", http_req(url, "GET", NULL, &r) && r.status == 502);
+  free(r.body);
+  vcache_close();
+
+  /* 1-byte file -> exact 1 byte delivered */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 1, __ATOMIC_RELEASE);
+  CHECK("T10: open 1-byte file", vcache_open("https://cdn.example.com/one.bin", NULL, 0, url, sizeof url));
+  CHECK("T10: 1-byte file delivers exact byte on GET & 206",
+        http_req(url, "GET", "bytes=0-0", &r) && r.status == 206 && r.len == 1 && verify_bytes(r.body, 0, 1));
+  free(r.body);
+  vcache_close();
+
+  /* 16 KB file + vcache_has_range / vcache_ahead_bytes / vcache_starving */
+  reset_mocks();
+  __atomic_store_n(&gFileSize, 16384, __ATOMIC_RELEASE);
+  CHECK("T10: open 16 KB file", vcache_open("https://cdn.example.com/tiny.mkv", NULL, 0, url, sizeof url));
+  for (int i = 0; i < 40; i++) { VcacheStats vs; if (vcache_stats(&vs) && vs.complete) break; usleep(15000); }
+  CHECK("T10: vcache_has_range, vcache_ahead_bytes, vcache_starving report exact state",
+        vcache_has_range(0, 16384) == 1 && vcache_has_range(0, 1024 * 1024) == 1
+        && vcache_ahead_bytes() == 16384 && vcache_starving() == 0);
+  vcache_close();
+}
+
 int main(void) {
   gMainTid = pthread_self();
   snprintf(gDataDir, sizeof gDataDir, "%s/vcache_test_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
   mkdir(gDataDir, 0755);
+  /* Drop a stale s999_1.bin to verify sweep_thread removes it at vcache_init() */
+  {
+    char cp[560], cd[600], stale[700];
+    snprintf(cp, sizeof cp, "%s/cache", gDataDir);
+    mkdir(cp, 0755);
+    snprintf(cd, sizeof cd, "%s/cache/vcache", gDataDir);
+    mkdir(cd, 0755);
+    snprintf(stale, sizeof stale, "%s/s999_1.bin", cd);
+    FILE *f = fopen(stale, "wb");
+    if (f) { fputs("stale", f); fclose(f); }
+  }
   vcache_init();
+  usleep(120000);
+  {
+    char stale[700];
+    snprintf(stale, sizeof stale, "%s/cache/vcache/s999_1.bin", gDataDir);
+    struct stat st;
+    CHECK("sweep_thread removed stale s999_1.bin on vcache_init", stat(stale, &st) != 0);
+  }
 
   test_ranges_and_parsers();
   test_full_fill_and_probes();
   test_upstream_protocol_edge_cases();
   test_eviction_toctou_and_pivot_stress();
+  test_t1_pause_backpressure_and_teardown();
+  test_t2_sliding_window_rolling_eviction_no_thrash();
+  test_t3_overlapping_conns_and_eof_tail_probe();
+  test_t4_seekprev_burst_multipart_and_starvation_gate();
+  test_t5_upstream_faults_real_backoff_and_stall_recycle();
+  test_t6_seek_latency_slas();
+  test_t7_rapid_60_seek_storm();
+  test_t8_settings_network_bg_transitions();
+  test_t9_norange_keepalive_and_client_saturation();
+  test_t10_corner_cases_and_helpers();
 
   vcache_shutdown();
   wait_all_pipes_freed();

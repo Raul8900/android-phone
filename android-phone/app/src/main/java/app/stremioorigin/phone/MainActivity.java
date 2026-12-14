@@ -215,15 +215,19 @@ public class MainActivity extends SDLActivity {
             netNow = netOf(cm, cm.getActiveNetwork());
             cm.registerDefaultNetworkCallback(new android.net.ConnectivityManager.NetworkCallback() {
                 void tell(String s) { if (!s.equals(netNow)) { netNow = s; logLine("[ctx] net " + s); } }
-                @Override public void onCapabilitiesChanged(android.net.Network n, android.net.NetworkCapabilities nc) { tell(netOf(nc)); }
+                @Override public void onCapabilitiesChanged(android.net.Network n, android.net.NetworkCapabilities nc) { tell(netOf(cm, nc)); }
                 @Override public void onLost(android.net.Network n) { tell("none, no internet"); } });
         } catch (Throwable e) { }
     }
-    static String netOf(android.net.ConnectivityManager cm, android.net.Network n) { try { return netOf(n == null ? null : cm.getNetworkCapabilities(n)); } catch (Throwable e) { return "none, no internet"; } }
-    static String netOf(android.net.NetworkCapabilities nc) {
+    static String netOf(android.net.ConnectivityManager cm, android.net.Network n) { try { return netOf(cm, n == null ? null : cm.getNetworkCapabilities(n)); } catch (Throwable e) { return "none, no internet"; } }
+    static String netOf(android.net.ConnectivityManager cm, android.net.NetworkCapabilities nc) {
         if (nc == null) return "none, no internet";
-        String kind = nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ? "ethernet" : nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? "wifi" : nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobile" : "other";
-        if (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) kind += " (vpn)";
+        boolean vpn = nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+        String kind = nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) ? "ethernet"
+            : nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ? "wifi"
+            : nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) ? "mobile"
+            : (nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED) || (vpn && cm != null && !cm.isActiveNetworkMetered())) ? "wifi" : "other";
+        if (vpn) kind += " (vpn)";
         return kind + ", " + (nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? "online" : "no internet"); }
     static String version(Context c) { try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; } catch (Throwable e) { return "?"; } }
     private static void exitInfo(Context c) {
@@ -387,7 +391,13 @@ public class MainActivity extends SDLActivity {
         return c; }
     /* downloads: on Wi-Fi (or a cable) now, and the places they can go (the app's own storage, then each card's) */
     public static boolean onWifi() { MainActivity a = self; if (a == null) return true; try { android.net.ConnectivityManager cm = (android.net.ConnectivityManager) a.getSystemService(Context.CONNECTIVITY_SERVICE);
-        android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork()); return nc != null && (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) || nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)); } catch (Throwable e) { return true; } }
+        if (cm == null) return true;
+        android.net.Network active = cm.getActiveNetwork(); if (active == null) return true; /* brief offline roam: keep prior unmetered assumption rather than misclassifying as cellular */
+        android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(active); if (nc == null) return true;
+        return nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            || nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            || nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+            || (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) && !cm.isActiveNetworkMetered()); } catch (Throwable e) { return true; } }
     public static String dlDirs() { MainActivity a = self; if (a == null) return ""; StringBuilder b = new StringBuilder(); try { java.io.File[] ds = a.getExternalFilesDirs(android.os.Environment.DIRECTORY_MOVIES);
         for (int i = 0; ds != null && i < ds.length; i++) if (ds[i] != null) { ds[i].mkdirs(); long free = ds[i].getUsableSpace(); b.append(i == 0 ? "phone" : "card").append('\t').append(ds[i].getAbsolutePath()).append('\t').append(free).append('\n'); } } catch (Throwable e) { } return b.toString(); }
     /* the media volume (0..1; below 0: read only) */
@@ -681,8 +691,8 @@ public class MainActivity extends SDLActivity {
               tiltX += (x - tiltX) * 0.15f; tiltY += (y - tiltY) * 0.15f; } public void onAccuracyChanged(android.hardware.Sensor s, int a) { } };
         sm.registerListener(tiltL, g, android.hardware.SensorManager.SENSOR_DELAY_GAME); } catch (Throwable e) { } }
     @Override protected void onPause() { super.onPause(); tiltOn(false); resumedNow = false; }
-    @Override protected void onResume() { super.onResume(); resumedNow = true; tiltOn(true); if (pendingDir != null) { String d = pendingDir; pendingDir = null; if (writable(d)) { pickedDir = d; pickState = 2; } else pickState = 3; } }
-    @Override protected void onStop() { super.onStop(); if (Build.VERSION.SDK_INT < 24 || !isInPictureInPictureMode()) { VideoPlane.pause(); if (wasPip) android.util.Log.i("StremioOrigin", "[pip] closed: the film stopped"); } wasPip = false; } /* (the small window closed: the app is stopped) */
+    @Override protected void onResume() { super.onResume(); resumedNow = true; tiltOn(true); logLine("[ctx] bg 0"); if (pendingDir != null) { String d = pendingDir; pendingDir = null; if (writable(d)) { pickedDir = d; pickState = 2; } else pickState = 3; } }
+    @Override protected void onStop() { super.onStop(); if (Build.VERSION.SDK_INT < 24 || !isInPictureInPictureMode()) { logLine("[ctx] bg 1"); VideoPlane.pause(); if (wasPip) android.util.Log.i("StremioOrigin", "[pip] closed: the film stopped"); } wasPip = false; } /* (the small window closed: the app is stopped) */
     private boolean wasPip;
     /* the player tells when a film runs, so Android 12+ goes to picture in picture by itself on the way home */
     public static void vPipUpdate() { final MainActivity a = self; if (a == null || Build.VERSION.SDK_INT < 26) return; a.runOnUiThread(() -> { try { a.setPictureInPictureParams(a.pipParams()); } catch (Throwable t) { } }); }

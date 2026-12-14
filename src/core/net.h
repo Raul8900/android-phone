@@ -56,6 +56,7 @@ int      net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdr
 typedef struct NetPipe NetPipe;
 NetPipe *net_pipe_new(void);
 void     net_pipe_free(NetPipe *p);
+void     net_pipe_fresh(NetPipe *p); /* force a fresh TCP/TLS connection on the next net_pipe_run() */
 int      net_pipe_run(NetPipe *p, const char *url, const char *headers, int head, NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs);
 
 /* Ranged reads on one kept-alive connection (worker threads only: it blocks). net_range_get reads

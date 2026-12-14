@@ -245,6 +245,9 @@ static int SDLCALL bg_watch(void *ud, SDL_Event *e) { (void)ud; if (e->type == S
     else if (e->type == SDL_APP_DIDENTERFOREGROUND && behind) { behind = 0; applog_line("[life] back in front"); } }
 #endif
   return 0; } /* (Android: the loop then stops inside SDL_PollEvent) */
+#ifdef SB_PHONE
+static int phone_sp_metered(void) { extern int vcache_on_wifi(void); return !vcache_on_wifi(); }
+#endif
 int main(int argc, char **argv) {
   (void)argc; (void)argv;
   /* webOS hands a native app its launch parameters as JSON in its first argument: a phone opening it to play something
@@ -337,7 +340,7 @@ int main(int argc, char **argv) {
   /* data + the services */
   crashrep_stage("network"); char p[1100]; snprintf(p, sizeof p, "%s/cacert.pem", plat_asset_dir()); net_init(p);
 #ifdef SB_PHONE
-  { extern void vcache_init(void); extern int vcache_metered(void); extern int (*sp_metered)(void); vcache_init(); sp_metered = vcache_metered; }
+  { extern void vcache_init(void); extern int (*sp_metered)(void); vcache_init(); sp_metered = phone_sp_metered; }
 #endif
 #ifdef SB_WEBOS
   cache_prune_start(40); /* the app partition is small and shared with every app's install */
@@ -387,7 +390,7 @@ int main(int argc, char **argv) {
       if (!inBg) { int nw = 0, nh = 0; SDL_GL_GetDrawableSize(win, &nw, &nh); if (nw > 0 && nh > 0 && (nw != dw || nh != dh)) { SDL_Event rz; memset(&rz, 0, sizeof rz); rz.type = SDL_WINDOWEVENT; rz.window.event = SDL_WINDOWEVENT_SIZE_CHANGED; rz.window.data1 = nw; rz.window.data2 = nh; SDL_PushEvent(&rz); fprintf(stderr, "[app] back in sight at %dx%d (was %dx%d): laid out again\n", nw, nh, dw, dh); } } /* (a size change while out of sight, the small window's or a turn, was dropped with the other events: the page kept the old shape) */
       if (inBg) { extern void app_clock(void); app_clock(); net_pump(); store_pump(); p2p_pump();
 #ifdef SB_PHONE
-        { extern void ph_dl_tick(void); extern void cast_pump(void); ph_dl_tick(); cast_pump(); } /* (and the TV: its notification, its lock-screen buttons) */
+        { extern void ph_dl_tick(void); extern void cast_pump(void); extern void vcache_tick(void); extern int vcache_on_wifi(void); extern void p2p_cache_changed(void); static Uint32 vcBgAt; static int bgWifi = -1; Uint32 bgNow = SDL_GetTicks(); if (bgNow - vcBgAt >= 1000) { vcBgAt = bgNow; vcache_tick(); int w = vcache_on_wifi(); if (bgWifi >= 0 && w != bgWifi) p2p_cache_changed(); bgWifi = w; } ph_dl_tick(); cast_pump(); } /* (and the TV: its notification, its lock-screen buttons; vcache & p2p track PiP network changes) */
         { extern int pplat_pip(void); extern void pplat_pip_sub(const char *); extern void player_sub_text(char *, size_t); static int pipWas;
           int pip = player_open() && pplat_pip(); if (pip && !pipWas) pplat_pip_sub(NULL); /* (a new small window: its words sent again) */ if (pip) { char t[1200]; extern void video_pump(void); video_pump(); player_sub_text(t, sizeof t); pplat_pip_sub(t); } else if (pipWas) pplat_pip_sub(""); /* (the clock read here: the player, which reads it as it draws, draws nothing now) */
           pipWas = pip; if (pip) { SDL_Delay(60); last = SDL_GetTicks(); continue; } } /* picture in picture: its subtitles, looked at 16 times a second */

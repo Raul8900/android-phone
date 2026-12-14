@@ -1,3 +1,6 @@
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64 /* 32-bit Android (armeabi-v7a): 64-bit fseeko/ftello past 2 GB */
+#endif
 #include <ctype.h>
 #include "platform/plat.h"
 #include "core/net.h"
@@ -14,6 +17,7 @@
 #ifndef SB_MAC
 #include <dlfcn.h>
 #endif
+_Static_assert(sizeof(off_t) == 8, "net requires 64-bit off_t for >2 GB local files");
 
 /* ---- the curl entry points, resolved at run time on the TV -------------------------------- */
 static CURL *(*f_easy_init)(void);
@@ -278,15 +282,27 @@ static void ssl_locks(void) {
   setLock(ssl_lock); fprintf(stderr, "[net] tls: OpenSSL 1.0 given %d locks for the request threads\n", n);
 }
 #endif
+static int curlReady;
+static int ensure_curl(void) {
+  if (__atomic_load_n(&curlReady, __ATOMIC_ACQUIRE)) return 1;
+  pthread_mutex_lock(&mu);
+  if (__atomic_load_n(&curlReady, __ATOMIC_RELAXED)) { pthread_mutex_unlock(&mu); return 1; }
+  int ok = resolve();
+  if (ok) {
+#ifndef SB_MAC
+    ssl_locks(); /* before the first request and the worker threads */
+#endif
+    f_global_init(CURL_GLOBAL_ALL);
+    share_start(); /* (after the global init, before any worker) */
+    __atomic_store_n(&curlReady, 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&mu);
+  return ok;
+}
 int net_init(const char *ca) {
   static int done; if (done) return 1; done = 1; /* (once: the crash report may start it early, before the window) */
   (void)ua(); /* made once here, before any worker thread reads it */
-  if (!resolve()) return 0;
-#ifndef SB_MAC
-  ssl_locks(); /* before the first request and the worker threads */
-#endif
-  f_global_init(CURL_GLOBAL_ALL);
-  share_start(); /* (after the global init, before any worker) */
+  if (!ensure_curl()) return 0;
   if (ca) snprintf(caPath, sizeof caPath, "%s", ca);
   for (int i = 0; i < WORKERS; i++) { pthread_t t; pthread_create(&t, NULL, worker, (void *)(size_t)i); pthread_detach(t); }
   { pthread_t t; pthread_create(&t, NULL, file_worker, NULL); pthread_detach(t); }
@@ -415,8 +431,9 @@ int net_post_sync(const char *url, const char *const *headers, const void *body,
 typedef struct { NetSink sink; void *ud; int stopped; } StreamCtx;
 static size_t stream_data(char *p, size_t s, size_t n, void *ud) { StreamCtx *x = ud; if (!x->sink((const unsigned char *)p, s * n, x->ud)) { x->stopped = 1; return 0; } return s * n; }
 static int stream_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) { (void)a; (void)b; (void)c; (void)d; StreamCtx *x = ud; if (!x->sink(NULL, 0, x->ud)) { x->stopped = 1; return 1; } return 0; } /* a stalled transfer can still be stopped */
+static int ensure_curl(void);
 int net_stream_sync(const char *url, int timeoutMs, NetSink sink, void *ud) {
-  if (!f_easy_init && !resolve()) return 0;
+  if (!ensure_curl()) return 0;
   CURL *c = f_easy_init(); if (!c) return 0;
   StreamCtx x = { sink, ud, 0 };
   f_easy_setopt(c, CURLOPT_URL, url); f_easy_setopt(c, CURLOPT_WRITEFUNCTION, stream_data); f_easy_setopt(c, CURLOPT_WRITEDATA, &x); struct curl_slist *pin = ts_pin(c, url);
@@ -435,14 +452,15 @@ int net_stream_sync(const char *url, int timeoutMs, NetSink sink, void *ud) {
 static struct { char *orig, *eff; } LED[8]; static int ledNext; static pthread_mutex_t ledMu = PTHREAD_MUTEX_INITIALIZER;
 static void led_put(const char *o, const char *e) { pthread_mutex_lock(&ledMu); int k = -1; for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, o)) k = i; if (k < 0) { k = ledNext; ledNext = (ledNext + 1) % 8; }
   char *a = strdup(o), *b = strdup(e); if (a && b) { free(LED[k].orig); free(LED[k].eff); LED[k].orig = a; LED[k].eff = b; } else { free(a); free(b); } pthread_mutex_unlock(&ledMu); }
-static void led_drop(const char *o) { pthread_mutex_lock(&ledMu); for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, o)) { free(LED[i].orig); free(LED[i].eff); LED[i].orig = LED[i].eff = NULL; } pthread_mutex_unlock(&ledMu); }
+static void led_drop_if(const char *o, const char *badEff) { pthread_mutex_lock(&ledMu); for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, o)) { if (!badEff || (LED[i].eff && !strcmp(LED[i].eff, badEff))) { free(LED[i].orig); free(LED[i].eff); LED[i].orig = LED[i].eff = NULL; } } pthread_mutex_unlock(&ledMu); }
 int net_led_known(const char *url) { pthread_mutex_lock(&ledMu); int k = 0; for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, url)) k = 1; pthread_mutex_unlock(&ledMu); return k; }
 static void led_fill(char **orig, char **eff, const char *url) {
-  if (*eff && *orig && !strcmp(*orig, url)) return;
   pthread_mutex_lock(&ledMu);
   for (int i = 0; i < 8; i++) if (LED[i].orig && !strcmp(LED[i].orig, url)) {
-    char *a = strdup(LED[i].orig), *b = strdup(LED[i].eff);
-    if (a && b) { free(*orig); free(*eff); *orig = a; *eff = b; } else { free(a); free(b); }
+    if (!*eff || !*orig || strcmp(*orig, url) || strcmp(*eff, LED[i].eff)) {
+      char *a = strdup(LED[i].orig), *b = strdup(LED[i].eff);
+      if (a && b) { free(*orig); free(*eff); *orig = a; *eff = b; } else { free(a); free(b); }
+    }
     break;
   }
   pthread_mutex_unlock(&ledMu);
@@ -450,12 +468,12 @@ static void led_fill(char **orig, char **eff, const char *url) {
 
 /* ---- a GET passed through as it arrives, with the caller's headers (the stream proxy: worker threads only) ---------- */
 typedef struct {
-  NetHdrSink hs; NetSink sink; void *ud; const char *origUrl;
-  int stopped, direct, bodyGot, retry, ledSaved, hopCode, hopBadCt;
-  char lastLoc[2048];
+  NetHdrSink hs; NetSink sink; void *ud; const char *origUrl; const char *avoidEff;
+  int stopped, direct, bodyGot, retry, ledSaved, hopCode, hopBadCt, hdrOk;
+  char lastLoc[4096];
 } PipeCtx;
 static int pipe_bad_ct(const char *v) {
-  return strcasestr(v, "text/html") || strcasestr(v, "mpegurl") || strcasestr(v, "application/json") || strcasestr(v, "dash+xml");
+  return strcasestr(v, "text/html") || strcasestr(v, "mpegurl") || strcasestr(v, "application/json") || strcasestr(v, "dash+xml") || strcasestr(v, "application/xml") || strcasestr(v, "text/xml");
 }
 static int pipe_slist_build(const char *headers, struct curl_slist **out) {
   *out = NULL;
@@ -475,25 +493,38 @@ static int pipe_slist_build(const char *headers, struct curl_slist **out) {
   *out = sl;
   return 1;
 }
+static int pipe_is_direct_reject(int code) {
+  return code == 400 || code == 401 || code == 403 || code == 404 || code == 410;
+}
 static size_t pipe_hdr(char *p, size_t s, size_t n, void *ud) {
-  PipeCtx *x = ud; size_t l = s * n; char line[1024]; size_t k = l < sizeof line - 1 ? l : sizeof line - 1; memcpy(line, p, k); line[k] = 0;
+  PipeCtx *x = ud; size_t l = s * n;
+  if (x->sink && !x->sink(NULL, 0, x->ud)) { x->stopped = 1; return 0; }
+  char line[4096]; size_t k = l < sizeof line - 1 ? l : sizeof line - 1; memcpy(line, p, k); line[k] = 0;
   int code = 0;
   if (!strncmp(line, "HTTP/", 5) && sscanf(line, "HTTP/%*s %d", &code) == 1) {
     x->hopCode = code; x->hopBadCt = 0;
-    if (x->direct && !x->bodyGot && code >= 400 && code != 416 && code != 429) { x->retry = 1; return 0; }
+    if (x->direct && !x->bodyGot && pipe_is_direct_reject(code)) { x->retry = 1; return 0; }
   } else if (x->hopCode >= 300 && x->hopCode < 400 && !strncasecmp(line, "location:", 9)) {
-    const char *v = line + 9; while (*v == ' ' || *v == '\t') v++;
-    size_t vl = strcspn(v, "\r\n");
-    if (vl > 7 && vl < sizeof x->lastLoc && (!strncasecmp(v, "http://", 7) || !strncasecmp(v, "https://", 8))) {
-      memcpy(x->lastLoc, v, vl); x->lastLoc[vl] = 0;
+    if (l >= sizeof line) {
+      x->lastLoc[0] = 0; /* truncated Location header: never publish a partial URL into LED[] */
+    } else {
+      const char *v = line + 9; while (*v == ' ' || *v == '\t') v++;
+      size_t vl = strcspn(v, "\r\n");
+      if (vl > 7 && vl < sizeof x->lastLoc && (!strncasecmp(v, "http://", 7) || !strncasecmp(v, "https://", 8))) {
+        memcpy(x->lastLoc, v, vl); x->lastLoc[vl] = 0;
+      } else {
+        x->lastLoc[0] = 0; /* relative redirect: never publish a stale earlier absolute hop into LED[] */
+      }
     }
   } else if (!strncasecmp(line, "content-type:", 13)) {
     if (pipe_bad_ct(line + 13)) x->hopBadCt = 1;
   } else if (line[0] == '\r' || line[0] == '\n') {
     if (x->direct && !x->bodyGot && (x->hopCode == 200 || x->hopCode == 206) && x->hopBadCt) { x->retry = 1; return 0; }
+    if ((x->hopCode == 200 || x->hopCode == 206) && !x->hopBadCt) x->hdrOk = 1;
     if (x->hs) x->hs(line, x->ud);
     /* Publish resolved absolute redirect into shared LED[] as soon as valid media headers finish */
-    if (!x->direct && !x->ledSaved && x->origUrl && (x->hopCode == 200 || x->hopCode == 206) && !x->hopBadCt && x->lastLoc[0] && strcmp(x->lastLoc, x->origUrl)) {
+    if (!x->direct && !x->ledSaved && x->origUrl && x->hdrOk && x->lastLoc[0] && strcmp(x->lastLoc, x->origUrl)
+        && (!x->avoidEff || strcmp(x->lastLoc, x->avoidEff))) {
       led_put(x->origUrl, x->lastLoc); x->ledSaved = 1;
     }
     return l;
@@ -503,13 +534,6 @@ static size_t pipe_hdr(char *p, size_t s, size_t n, void *ud) {
 }
 static size_t pipe_data(char *p, size_t s, size_t n, void *ud) { PipeCtx *x = ud; if (s * n > 0) x->bodyGot = 1; if (x->sink && !x->sink((const unsigned char *)p, s * n, x->ud)) { x->stopped = 1; return 0; } return s * n; }
 static int pipe_poll(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) { (void)a; (void)b; (void)c; (void)d; PipeCtx *x = ud; if (x->sink && !x->sink(NULL, 0, x->ud)) { x->stopped = 1; return 1; } return 0; }
-static int ensure_curl(void) {
-  if (__atomic_load_n(&f_easy_init, __ATOMIC_ACQUIRE)) return 1;
-  pthread_mutex_lock(&mu);
-  int ok = f_easy_init != NULL || resolve();
-  pthread_mutex_unlock(&mu);
-  return ok;
-}
 int net_pipe_sync(const char *url, const char *headers, int head, NetHdrSink hs, NetSink sink, void *ud, int stallSec) { return net_pipe_sync_ct(url, headers, head, hs, sink, ud, stallSec, 10000); }
 /* the same with its own connect time (a live channel's check: 3 s, so one server that hangs does not use the whole search) */
 int net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs) {
@@ -536,35 +560,40 @@ int net_pipe_sync_ct(const char *url, const char *headers, int head, NetHdrSink 
 }
 
 /* ---- kept-alive streaming handle (worker threads only: reuses TCP/TLS, shared DNS/TLS, and LED redirect cache) ------ */
-struct NetPipe { CURL *c; char *orig, *eff; int noDirect; };
+struct NetPipe { CURL *c; char *orig, *eff; int noDirect, freshNext; };
 NetPipe *net_pipe_new(void) {
   if (!ensure_curl()) return NULL;
   NetPipe *p = calloc(1, sizeof *p); if (!p) return NULL;
   p->c = f_easy_init(); if (!p->c) { free(p); return NULL; }
   f_easy_setopt(p->c, CURLOPT_TCP_KEEPALIVE, 1L);
-  f_easy_setopt(p->c, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
-  f_easy_setopt(p->c, CURLOPT_BUFFERSIZE, 262144L);
+  f_easy_setopt(p->c, CURLOPT_TCP_KEEPIDLE, 15L);
+  f_easy_setopt(p->c, CURLOPT_TCP_KEEPINTVL, 5L);
+  f_easy_setopt(p->c, CURLOPT_TCP_NODELAY, 1L);
+  f_easy_setopt(p->c, CURLOPT_DNS_CACHE_TIMEOUT, 60L);
+  f_easy_setopt(p->c, CURLOPT_BUFFERSIZE, 524288L);
   if (shareH) f_easy_setopt(p->c, CURLOPT_SHARE, shareH);
   return p;
 }
+void net_pipe_fresh(NetPipe *p) { if (p) p->freshNext = 1; }
 void net_pipe_free(NetPipe *p) {
   if (!p) return;
   if (p->c) f_easy_cleanup(p->c);
   free(p->orig); free(p->eff); free(p);
 }
-static int pipe_perform(NetPipe *p, const char *target, const char *origUrl, const char *headers, int head, int direct, NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs, PipeCtx *x, long *codeOut) {
-  memset(x, 0, sizeof *x); x->hs = hs; x->sink = sink; x->ud = ud; x->origUrl = p->noDirect ? NULL : origUrl; x->direct = direct;
+static int pipe_perform(NetPipe *p, const char *target, const char *origUrl, const char *avoidEff, const char *headers, int head, int direct, int fresh, NetHdrSink hs, NetSink sink, void *ud, int stallSec, long connectMs, PipeCtx *x, long *codeOut) {
+  memset(x, 0, sizeof *x); x->hs = hs; x->sink = sink; x->ud = ud; x->origUrl = p->noDirect ? NULL : origUrl; x->avoidEff = avoidEff; x->direct = direct;
   *codeOut = 0;
   struct curl_slist *sl = NULL;
   if (!pipe_slist_build(headers, &sl)) return (int)CURLE_OUT_OF_MEMORY;
   CURL *c = p->c;
   f_easy_setopt(c, CURLOPT_URL, target);
+  f_easy_setopt(c, CURLOPT_FRESH_CONNECT, fresh ? 1L : 0L);
   f_easy_setopt(c, CURLOPT_HEADERFUNCTION, pipe_hdr); f_easy_setopt(c, CURLOPT_HEADERDATA, x);
   f_easy_setopt(c, CURLOPT_WRITEFUNCTION, pipe_data); f_easy_setopt(c, CURLOPT_WRITEDATA, x);
   f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, pipe_poll); f_easy_setopt(c, CURLOPT_XFERINFODATA, x); f_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
   f_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); f_easy_setopt(c, CURLOPT_MAXREDIRS, 8L); f_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
   f_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, connectMs > 0 ? connectMs : 10000L);
-  f_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L); f_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)(stallSec > 0 ? stallSec : 30));
+  f_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, head ? 1L : 8192L); f_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)(stallSec > 0 ? stallSec : 30));
   f_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Web0S; Linux) StremioOrigin");
   f_easy_setopt(c, CURLOPT_NOBODY, head ? 1L : 0L);
   if (!head) f_easy_setopt(c, CURLOPT_HTTPGET, 1L);
@@ -574,6 +603,7 @@ static int pipe_perform(NetPipe *p, const char *target, const char *origUrl, con
   CURLcode rc = f_easy_perform(c);
   long code = 0; f_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
   /* Clear all per-call callbacks and pointers so curl_easy_cleanup never sees a stale stack PipeCtx */
+  f_easy_setopt(c, CURLOPT_FRESH_CONNECT, 0L);
   f_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
   f_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, (void *)NULL); f_easy_setopt(c, CURLOPT_XFERINFODATA, (void *)NULL);
   f_easy_setopt(c, CURLOPT_HEADERFUNCTION, (void *)NULL);   f_easy_setopt(c, CURLOPT_HEADERDATA, (void *)NULL);
@@ -591,19 +621,27 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head, Net
   if (p->noDirect && p->orig && strcmp(p->orig, url)) p->noDirect = 0;
   if (!p->noDirect) led_fill(&p->orig, &p->eff, url);
   int direct = p->eff && p->orig && !strcmp(p->orig, url);
+  int fresh = p->freshNext; p->freshNext = 0;
   PipeCtx x; long code = 0;
-  int rc = pipe_perform(p, direct ? p->eff : url, url, headers, head, direct, hs, sink, ud, stallSec, connectMs, &x, &code);
-  if (direct && !x.bodyGot && !x.stopped && (x.retry || rc != CURLE_OK || (code >= 400 && code != 416 && code != 429))) {
-    int httpReject = x.retry || (code >= 400 && code != 416 && code != 429);
-    char *was = p->eff; p->eff = NULL; direct = 0; led_drop(url);
-    rc = pipe_perform(p, url, url, headers, head, 0, hs, sink, ud, stallSec, connectMs, &x, &code);
-    if (httpReject && (code == 200 || code == 206) && !x.hopBadCt && !x.stopped) {
+  int rc = pipe_perform(p, direct ? p->eff : url, url, NULL, headers, head, direct, fresh, hs, sink, ud, stallSec, connectMs, &x, &code);
+  /* Stale keep-alive socket drop on direct CDN: retry direct ONCE on a fresh socket before discarding LED[] */
+  if (direct && !fresh && !x.bodyGot && !x.stopped && code == 0 && (rc == CURLE_RECV_ERROR || rc == CURLE_GOT_NOTHING || rc == CURLE_SEND_ERROR)) {
+    rc = pipe_perform(p, p->eff, url, NULL, headers, head, direct, 1, hs, sink, ud, stallSec, connectMs, &x, &code);
+  }
+  /* Fall back to origUrl on auth/4xx rejection, bad content-type, or persistent connection failure (NEVER poison noDirect on 5xx!) */
+  int directReject = x.retry || pipe_is_direct_reject((int)code);
+  int directDead = direct && !x.bodyGot && !x.stopped && (directReject || (code == 0 && rc != CURLE_OK));
+  if (directDead) {
+    char *was = p->eff; p->eff = NULL; direct = 0;
+    led_drop_if(url, was);
+    rc = pipe_perform(p, url, url, directReject ? was : NULL, headers, head, 0, 1, hs, sink, ud, stallSec, connectMs, &x, &code);
+    if (directReject && x.hdrOk) {
       char *e = NULL; f_easy_getinfo(p->c, CURLINFO_EFFECTIVE_URL, &e);
-      if (e && was && !strcmp(e, was)) { p->noDirect = 1; led_drop(url); }
+      if (e && was && !strcmp(e, was)) { p->noDirect = 1; led_drop_if(url, was); }
     }
     free(was);
   }
-  if (!direct && !p->noDirect && !x.stopped && !x.hopBadCt && (code == 200 || code == 206)) {
+  if (!direct && !p->noDirect && x.hdrOk) {
     char *e = NULL; f_easy_getinfo(p->c, CURLINFO_EFFECTIVE_URL, &e);
     if (e && *e && strcmp(e, url)) {
       char *o = strdup(url), *f = strdup(e);
@@ -612,6 +650,7 @@ int net_pipe_run(NetPipe *p, const char *url, const char *headers, int head, Net
     }
   }
   if (x.stopped) return -1;
+  if (rc != CURLE_OK || code >= 500 || code == 429) p->freshNext = 1;
   return rc == CURLE_OK ? (int)code : 0;
 }
 
@@ -638,7 +677,7 @@ static size_t range_data(char *p, size_t s, size_t n, void *ud) {
   return r->got >= r->len ? 0 : add;                                      /* a 200 for the whole file: stopped once it has what was asked */
 }
 NetRange *net_range_new(void) {
-  if (!f_easy_init && !resolve()) return NULL;
+  if (!ensure_curl()) return NULL;
   NetRange *r = calloc(1, sizeof *r); if (!r) return NULL;
   r->c = f_easy_init(); if (!r->c) { free(r); return NULL; }
   f_easy_setopt(r->c, CURLOPT_BUFFERSIZE, 131072L);
@@ -668,6 +707,7 @@ static int range_once(NetRange *h, const char *url, long long start, long len, u
   if (r.got > 0 && (r.status == 200 || r.status == 206)) { *out = r.buf; *got = r.got; return NR_OK; } /* full, or a server that cut the response: what came */
   free(r.buf);
   if (rc == CURLE_OPERATION_TIMEDOUT) return NR_TIMEOUT;
+  if (r.status == 501) return NR_NORANGE;
   if (r.status == 429 || r.status >= 500) return NR_BUSY;
   if (r.status >= 400) return NR_HTTP;
   return NR_NET;
@@ -703,14 +743,14 @@ int net_range_multi(NetRange *h, const char *url, const long long *st, const lon
   int direct = h->eff && h->orig && !strcmp(h->orig, url); char *rg = malloc((size_t)n * 48 + 8); if (!rg) return NR_NET; rg[0] = 0; long want = 0;
   for (int i = 0, o = 0; i < n; i++) { o += snprintf(rg + o, 48, "%s%lld-%lld", i ? "," : "", st[i], st[i] + ln[i] - 1); want += ln[i]; }
   for (int pass = 0; pass < 2; pass++) {
-    MultiCtx m; memset(&m, 0, sizeof m); m.max = want + n * 1024L + 65536; CURL *c = h->c; /* (no reset: the handle keeps its shared TLS and DNS caches) */
+    MultiCtx m; memset(&m, 0, sizeof m); m.max = want + n * 4096L + 65536; CURL *c = h->c; /* (no reset: the handle keeps its shared TLS and DNS caches) */
     f_easy_setopt(c, CURLOPT_URL, direct ? h->eff : url); f_easy_setopt(c, CURLOPT_RANGE, rg); struct curl_slist *pin = ts_pin(c, url);
     f_easy_setopt(c, CURLOPT_HEADERFUNCTION, multi_hdr); f_easy_setopt(c, CURLOPT_HEADERDATA, &m); f_easy_setopt(c, CURLOPT_WRITEFUNCTION, multi_data); f_easy_setopt(c, CURLOPT_WRITEDATA, &m);
     f_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); f_easy_setopt(c, CURLOPT_MAXREDIRS, 5L); f_easy_setopt(c, CURLOPT_NOSIGNAL, 1L); f_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, 8000L); f_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)timeoutMs);
     f_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Web0S; Linux) StremioOrigin"); f_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L); if (caPath[0]) f_easy_setopt(c, CURLOPT_CAINFO, caPath);
     CURLcode rc = f_easy_perform(c); if (pin) { f_easy_setopt(c, CURLOPT_RESOLVE, (struct curl_slist *)NULL); f_slist_free_all(pin); }
     if (httpStatus) *httpStatus = m.status;
-    if (direct && !pass && ((rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && m.status == 200)) || (m.status >= 400 && m.status != 416 && m.status != 429))) { free(m.buf); led_drop(url); free(h->eff); h->eff = NULL; direct = 0; continue; } /* (where the link led stopped answering: through the link again) */
+    if (direct && !pass && ((rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && m.status == 200)) || (m.status >= 400 && m.status != 416 && m.status != 429))) { free(m.buf); if (m.status < 500) led_drop_if(url, h->eff); free(h->eff); h->eff = NULL; direct = 0; continue; } /* (where the link led stopped answering: through the link again) */
     if (m.status == 429 || m.status == 503) { free(m.buf); free(rg); return NR_BUSY; }
     if (rc == CURLE_OPERATION_TIMEDOUT) { free(m.buf); free(rg); return NR_TIMEOUT; }
     if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && m.status != 206)) { free(m.buf); free(rg); return NR_NET; }
@@ -732,7 +772,7 @@ int net_range_get(NetRange *h, const char *url, long long start, long len, unsig
   if (h->noDirect && h->orig && strcmp(h->orig, url)) h->noDirect = 0; /* (another stream on this handle: learnt afresh) */
   int direct = h->eff && h->orig && !strcmp(h->orig, url); struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   int rc = range_once(h, direct ? h->eff : url, start, len, out, got, total, httpStatus, timeoutMs);
-  if (direct && (rc == NR_HTTP || rc == NR_NET)) { fprintf(stderr, "[range] where the link led stopped answering (%d, HTTP %d): through the link again\n", rc, httpStatus ? *httpStatus : 0); char *was = h->eff; h->eff = NULL; direct = 0; led_drop(url); rc = range_once(h, url, start, len, out, got, total, httpStatus, timeoutMs);
+  if (direct && (rc == NR_HTTP || rc == NR_NET)) { fprintf(stderr, "[range] where the link led stopped answering (%d, HTTP %d): through the link again\n", rc, httpStatus ? *httpStatus : 0); char *was = h->eff; h->eff = NULL; direct = 0; led_drop_if(url, was); rc = range_once(h, url, start, len, out, got, total, httpStatus, timeoutMs);
     if (rc == NR_OK || rc == NR_NORANGE) { char *e = NULL; f_easy_getinfo(h->c, CURLINFO_EFFECTIVE_URL, &e); if (e && was && !strcmp(e, was)) { h->noDirect = 1; fprintf(stderr, "[range] where the link leads answers only through it: read through the link from now on\n"); } } free(was); } /* (the same place again: not an expired token, it needs the link (a cookie, a referrer); never tried directly again for this stream) */
   clock_gettime(CLOCK_MONOTONIC, &t1); double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; static double lastSaid;
   if ((ms > 1500 || rc != NR_OK) && t1.tv_sec - lastSaid >= 1) { lastSaid = t1.tv_sec; long nc = 0; double tc = 0, ts = 0, tf = 0; f_easy_getinfo(h->c, CURLINFO_NUM_CONNECTS, &nc); f_easy_getinfo(h->c, CURLINFO_CONNECT_TIME, &tc); f_easy_getinfo(h->c, CURLINFO_APPCONNECT_TIME, &ts); f_easy_getinfo(h->c, CURLINFO_STARTTRANSFER_TIME, &tf);

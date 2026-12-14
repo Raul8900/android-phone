@@ -215,10 +215,10 @@ static long clamp_in(const Prof *P, long want, long room) {
 static long clamp_window(long want, long room) { return clamp_in(&PF, want, room); }
 /* short of room: the window smaller than it would be with room enough (a film bigger than a USB drive's 8 GB cap or
    phone cache cap is not short when it still meets the real streaming need) */
-static int low_of(const Prof *P, long w) {
+static int low_of(const Prof *P, long w, double bps) {
   long full = P->target < P->wmax ? P->target : P->wmax;
   if (P->loc == LOC_FLASH && P->phoneCache) {
-    long need = want_window(A.bps);
+    long need = want_window(bps);
     if (need < full) full = need;
   }
   return P->flashShort || w < full;
@@ -261,9 +261,10 @@ static void choose_profile(Prof *P) {
   if (pick == 1 && !ram) pick = 0; /* nothing usable at all: the flash folder, the engine says what fails */
   P->flashShort = !fOk || fBud < W_GOOD;
   if (pick == 0) { P->loc = LOC_FLASH; snprintf(P->root, sizeof P->root, "%s", fr);
+    long base = P->wmax;
     long pc = phone_cache_active() ? phone_cache_cap_mb() : 0;
-    /* Only enable large phone flash cache when hole-punching works and > 1.5 GB + W_GOOD is free (never drain flash below 1.5 GB) */
-    if (pc > 0 && fOk && (keep_override() >= 0 || fFree > 1536 + W_GOOD)) {
+    /* Only enable large phone flash cache when hole-punching works and keeping 1.5 GB free still beats the normal base window */
+    if (pc > 0 && fOk && (keep_override() >= 0 || fFree - 1536 > base)) {
       if (pc > P->wmax) P->wmax = pc;
       if (keep_override() < 0 && fRes < 1536) { fRes = 1536; fBud = fFree - fRes; }
       P->phoneCache = 1;
@@ -277,7 +278,7 @@ static void choose_profile(Prof *P) {
   if (pick == 0 && ram) rmdir(ram); else if (pick == 1) rmdir(fr); /* the probe's empty folder where the window is not */
   if (P->budget < W_FLOOR) P->budget = W_FLOOR; /* never "not possible": the smallest window, wherever there is most room */
   P->target = want_for(P, 0, 0); P->window = clamp_in(P, P->target, P->budget);
-  P->lowStorage = low_of(P, P->window);
+  P->lowStorage = low_of(P, P->window, 0);
   char fs[96], rs[96];
   if (fOk) snprintf(fs, sizeof fs, "%ld MB free, keeps %ld -> %ld MB", fFree, fRes, fBud); else snprintf(fs, sizeof fs, "not usable");
   if (ram) snprintf(rs, sizeof rs, "%s %ld MB free, keeps %ld -> %ld MB", rKind == LOC_RAM ? "tmpfs" : "disk", rFree, rRes, rBud); else snprintf(rs, sizeof rs, "not usable");
@@ -311,7 +312,7 @@ static void apply_memory_settings(void) {
     { "send_buffer_watermark_factor", {   50,    50,    50 } },
     { "recv_socket_buffer_size",      { 131072, 262144, 0 } },   /* 0: the system's own (recv_buffer) */
     { "send_socket_buffer_size",      { 65536, 131072, 0 } },
-    { "max_queued_disk_bytes",        { 524288, 1048576, 1048576 } },
+    { "max_queued_disk_bytes",        { 524288, 1048576, 4194304 } },
     { "max_allowed_in_request_queue", {   64,   250,   500 } },
     { "unchoke_slots_limit",          {    4,     6,     8 } },
     { "dht_max_peers",                {  300,  1000,  5000 } },
@@ -330,7 +331,7 @@ static void apply_memory_settings(void) {
   if (bad[0]) fprintf(stderr, "[p2p] settings not taken:%s\n", bad);
   apply_connections(0);
 }
-static uint64_t mem_cache_bytes(void) { return (PF.tier == 0 ? 4 : PF.tier == 1 ? 8 : 16) * MB; }
+static uint64_t mem_cache_bytes(void) { return (PF.tier == 0 ? 4 : PF.tier == 1 ? 8 : (PF.memTotal >= 4000 ? 32 : 16)) * MB; }
 static uint64_t upload_bps(void) { return (PF.tier == 0 ? 256 : PF.tier == 1 ? 512 : 1024) * 1024ull; }
 
 /* A crash that comes back: the engine's saved state (its DHT table) or a torrent restarted at launch can bring the app
@@ -386,7 +387,7 @@ static void watch_usb(double t) {
     if (!__atomic_load_n(&relocReady, __ATOMIC_ACQUIRE)) return;
     relocating = 0; relocReady = 0;
     if (relocRun != engRun || !strcmp(relocTo.root, PF.root)) return; /* worked out for an engine that stopped since, or no change */
-    Prof n = relocTo; n.target = want_for(&n, A.bps, A.size); n.window = clamp_in(&n, n.target, n.budget); n.lowStorage = low_of(&n, n.window);
+    Prof n = relocTo; n.target = want_for(&n, A.bps, A.size); n.window = clamp_in(&n, n.target, n.budget); n.lowStorage = low_of(&n, n.window, A.bps);
     if (E->relocate(n.root, (uint64_t)n.seg * MB)) { fprintf(stderr, "[p2p] window could not move to %s\n", n.root); return; }
     char *old = strdup(PF.root); int was = PF.loc; long ww = PF.window;
     PF = n; snprintf(cacheDir, sizeof cacheDir, "%s", PF.root); E->window((uint64_t)PF.window * MB); A.lastWatch = 0; relocAt = now_s();
@@ -527,6 +528,7 @@ void p2p_resolve(const char *url, P2pCb cb, void *ud) {
   R.on = 1; R.stage = 0; R.status[0] = 0;
   if (RM.playing[0]) remote_drop(); /* (the one before, on the server) */
   if (p2p_server_set()) { remote_start(); return; } /* (a torrent server: it downloads, this device plays) */
+  phone_cache_snapshot();
   if (ensure_engine()) fail(T("Couldn’t start the torrent engine"));
 }
 void p2p_cancel(void) { if (RM.on) { RM.on = 0; RM.stage = 0; char u[400]; snprintf(u, sizeof u, "%s/%s/remove", RM.srv, RM.ih); net_get_timeout(u, 5000, NULL, NULL); } if (!R.on) return; R.on = 0; R.status[0] = 0; R.cb = NULL; if (E && ENG() == ENG_ON) { if (fx_uses(R.ih)) E->unstream(R.ih, -1, 0); else E->remove(R.ih); } idleSince = now_s(); } /* (a download of it goes on) */
@@ -580,11 +582,26 @@ static void watch_room(double t) {
   if (PF.loc == LOC_RAM) fr -= resident; /* the Mac's stand-in free memory (SB_MEMFREE) does not shrink as the window fills; a TV's does */
 #endif
   long room = fr + resident - PF.reserve;
+  if (PF.loc == LOC_FLASH && PF.phoneCache && keep_override() < 0) {
+    long base = PF.tier == 0 ? 256 : PF.tier == 1 ? 384 : 512;
+    if (room < base) {
+      PF.phoneCache = 0; PF.wmax = base; PF.reserve = flash_reserve();
+      room = fr + resident - PF.reserve;
+      PF.target = want_for(&PF, A.bps, A.size);
+    }
+  }
   if (t - A.lastReport >= 30) { A.lastReport = t; /* for the TV's log: is the window holding, and how does the engine fare */
     fprintf(stderr, "[p2p] buffer: %ld MB in %s (window %ld MB, freed %llu MB, refetched %llu pieces), %ld MB free there, %u peers, %.1f MB/s, engine cache %llu MB%s\n", resident, loc_name(PF.loc), PF.window,
       (unsigned long long)(st.freed / MB), (unsigned long long)st.refetched, fr, st.peers, A.rate / 1e6, (unsigned long long)(st.mem_cache_used / MB), st.window_unsupported ? ", STORAGE CANNOT FREE PIECES" : ""); }
   long w = clamp_window(PF.target, room);
-  int low = low_of(&PF, w);
+  /* Leaving Wi-Fi for mobile data: preserve pieces already cached on Wi-Fi while disk headroom is healthy
+     instead of synchronously punching gigabytes; p2p_pace() throttles new cellular traffic. */
+  if (PF.loc == LOC_FLASH && !phone_cache_active() && resident > w && fr > PF.reserve + 128) {
+    long keep = resident < room ? resident : room;
+    if (keep > PF.window) keep = PF.window;
+    if (keep > w) w = keep;
+  }
+  int low = low_of(&PF, w, A.bps);
   if (low != PF.lowStorage) PF.lowStorage = low;
   long step = PF.loc == LOC_USB ? 128 : 8; /* a USB drive keeps 30 % free and frees in 16 MB segments: only changes worth it */
   if (w != PF.window && (w < PF.window - (PF.loc == LOC_USB ? step : 0) || w - PF.window >= step)) { /* shrink at once, grow in steps worth a change */
@@ -596,12 +613,16 @@ static void watch_room(double t) {
 /* full speed at the start, after a seek and while the player waits; after 15 s of smooth play, at most
    twice the file's average bitrate (at least 1 MB/s) so the rest of the home line stays free.
    On a phone with Video cache enabled on Wi-Fi, keep full peer speed so the entire film caches ahead for smooth seeking. */
+static long gAppliedCapMb = -1;
+static int  gAppliedWifiOk = -1;
 void p2p_pace(int playing, int buffering, double dur) {
   if (!E || ENG() != ENG_ON || !A.ih[0]) return;
   phone_cache_snapshot();
   if (dur > 60 && A.size > 0 && dur != A.dur) { A.dur = dur; window_follow((double)A.size / dur); }
   if (playing && !buffering) { A.calm++; A.playedOnce = 1; A.stallT0 = 0; } else A.calm = 0;
-  int fullCache = PF.loc == LOC_FLASH && phone_cache_active();
+  long curCap = phone_cache_cap_mb(); int curWifi = phone_cache_wifi_ok();
+  if (curCap != gAppliedCapMb || curWifi != gAppliedWifiOk) p2p_cache_changed();
+  int fullCache = PF.loc == LOC_FLASH && PF.phoneCache && phone_cache_active();
   if (fullCache != A.lastFullCache) { A.lastFullCache = fullCache; p2p_cache_changed(); }
   int mobLimit = 0;
 #ifdef SB_PHONE
@@ -617,13 +638,15 @@ void p2p_pace(int playing, int buffering, double dur) {
 void p2p_cache_changed(void) {
   phone_cache_snapshot();
   if (!E || ENG() != ENG_ON || PF.loc != LOC_FLASH) return;
+  gAppliedCapMb = phone_cache_cap_mb();
+  gAppliedWifiOk = phone_cache_wifi_ok();
   long base = PF.tier == 0 ? 256 : PF.tier == 1 ? 384 : 512;
   long pc = phone_cache_active() ? phone_cache_cap_mb() : 0;
   sbe_stats st; memset(&st, 0, sizeof st);
   long resident = E->stats(&st) == 0 ? (long)(st.resident / MB) : 0;
   long fr = free_mb(PF.root);
   long totalAvail = fr >= 0 ? fr + resident : -1;
-  if (pc > 0 && PF.seg == 0 && (keep_override() >= 0 || (totalAvail > 1536 + W_GOOD))) {
+  if (pc > 0 && PF.seg == 0 && (keep_override() >= 0 || (totalAvail - 1536 > base))) {
     PF.phoneCache = 1;
     PF.wmax = pc > base ? pc : base;
     PF.reserve = keep_override() >= 0 ? keep_override() : (flash_reserve() > 1536 ? flash_reserve() : 1536);
@@ -638,7 +661,7 @@ void p2p_cache_changed(void) {
   }
   PF.target = want_for(&PF, A.bps, A.size);
   A.lastWatch = 0;
-  if (PF.phoneCache && A.gentle) { A.gentle = 0; E->limits(0, upload_bps()); }
+  if (PF.phoneCache && phone_cache_active() && A.gentle) { A.gentle = 0; E->limits(0, upload_bps()); }
 }
 double p2p_cached_frac(void) {
   if (!E || ENG() != ENG_ON || !A.ih[0] || A.size == 0) return 0;
@@ -803,7 +826,7 @@ void p2p_pump(void) {
     int idx = pick_file(files, n, R.want);
     if (idx < 0) { fprintf(stderr, "[p2p] %s: file #%d is not a video of this torrent's %d file(s)\n", R.ih, R.want, n); E->remove(R.ih); fail(T("The file isn’t in this torrent pack")); return; }
     R.idx = (uint32_t)idx; R.size = files[idx].size; R.stage = 2;
-    snprintf(A.ih, sizeof A.ih, "%s", R.ih); A.idx = R.idx; A.size = R.size; A.lastWatch = 0; A.lastFullCache = PF.loc == LOC_FLASH && phone_cache_active();
+    snprintf(A.ih, sizeof A.ih, "%s", R.ih); A.idx = R.idx; A.size = R.size; A.lastWatch = 0; A.lastFullCache = PF.loc == LOC_FLASH && PF.phoneCache && phone_cache_active();
     { double est = (double)R.size / 5400.0; if (est < 0.4 * MB) est = 0.4 * MB; if (est > 6.0 * MB) est = 6.0 * MB; window_follow(est); } /* a guess from the size (a 90-minute film) until the player knows the length */
     fprintf(stderr, "[p2p] %s: %d file(s), playing #%d (%llu MB) after %.1f s\n", R.ih, n, idx, (unsigned long long)(R.size >> 20), t - R.t0);
   }
@@ -813,7 +836,7 @@ void p2p_pump(void) {
       if (again) { if (!R.againUntil) { R.againUntil = t + 8; fprintf(stderr, "[p2p] the engine is busy (%s): asking again\n", er); } if (t < R.againUntil) return; }
       fprintf(stderr, "[p2p] stream failed: %s\n", er); fail(T("Couldn’t start the torrent engine")); return; }
     if (r == 0) return;
-    snprintf(A.ih, sizeof A.ih, "%s", R.ih); A.idx = R.idx; A.size = R.size; A.calm = 0; A.gentle = 0; A.lastFullCache = PF.loc == LOC_FLASH && phone_cache_active(); E->limits(0, upload_bps());
+    snprintf(A.ih, sizeof A.ih, "%s", R.ih); A.idx = R.idx; A.size = R.size; A.calm = 0; A.gentle = 0; A.lastFullCache = PF.loc == LOC_FLASH && PF.phoneCache && phone_cache_active(); E->limits(0, upload_bps());
     P2pCb cb = R.cb; void *ud = R.ud; uint64_t size = R.size; R.on = 0; R.status[0] = 0;
     fprintf(stderr, "[p2p] stream ready after %.1f s: %s\n", t - R.t0, url);
     if (cb) cb(ud, url, NULL, size);

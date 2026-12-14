@@ -37,7 +37,7 @@ int player_live(void); int player_live_broadcast(void); int player_live_channel(
 static int live_now(void) { return player_live_broadcast() || player_live_channel(); } /* a live broadcast, or a channel (between two of its streams too) */
 
 extern void player_toggle_play(void); extern void player_seek_dir(int dir); extern int player_paused(void);
-extern double player_time(void); extern double player_dur(void); extern void player_seek_to(double t); extern void player_next_aspect(void);
+extern double player_time(void); extern double player_seek_target(void); extern int player_mkv_time_to_off(double t, long long *offOut); extern double player_dur(void); extern void player_seek_to(double t); extern void player_next_aspect(void);
 extern const char *player_aspect(void); extern void player_back(void); extern const char *player_name(void); extern const char *player_logo(void);
 extern void player_sub_line(char *out, size_t cap); extern int player_has_eps(void); extern int player_has_next(void); extern void player_next(void);
 extern int player_is_trailer(void); extern double player_buffered(void);
@@ -69,18 +69,24 @@ extern int player_now(Item *it, char *vid, size_t vcap, const Stream **st);
 static int playing_local(void) { Item it; char v[96]; const Stream *st; return player_now(&it, v, sizeof v, &st) && !strncmp(st->url, "file:", 5); } /* a file on the phone: seeks land at once */
 static int seek_cached_at(double t) {
   if (playing_local()) return 1;
-  double d = player_dur();
-  if (d > 0 && vcache_active()) {
-    double f = t / d;
-    if (f < 0.0) f = 0.0;
-    if (f > 1.0) f = 1.0;
-    if (vcache_has_frac(f)) return 1;
+  if (vcache_active()) {
+    long long off = -1;
+    if (player_mkv_time_to_off(t, &off) && off >= 0)
+      return vcache_has_range(off, 1024LL * 1024);
+    double d = player_dur();
+    if (d > 0) {
+      double f = t / d;
+      if (f < 0.0) f = 0.0;
+      if (f > 1.0) f = 1.0;
+      if (vcache_has_frac(f)) return 1;
+    }
   }
   return 0;
 }
 static int seek_step(void);
 static double jump_target(int dir) {
-  double d = player_dur(), t = player_time() + dir * seek_step();
+  double d = player_dur(), base = player_seek_target() >= 0 ? player_seek_target() : player_time();
+  double t = base + dir * seek_step();
   if (t < 0) t = 0;
   if (d > 0 && t > d) t = d;
   return t;
@@ -217,7 +223,7 @@ static void a_panel(int kind, int b) { (void)b; if (panel == kind) { a_back(0, 0
   { void ph_live_panel_state(int on); void ph_live_panel_open(Scroll *list); ph_live_panel_state(kind == 9); if (kind == 9) ph_live_panel_open(&panV); }
   tween_to(&panA, 1, 0.36f, EASE_WEB); keep(); }
 static const float SPEEDS[6] = { 0.5f, 0.75f, 1, 1.25f, 1.5f, 2 };
-static void a_speed(int i, int b) { (void)b; speed = SPEEDS[i]; pplat_rate(speed); }
+static void a_speed(int i, int b) { (void)b; speed = SPEEDS[i]; extern void player_set_rate(float r); player_set_rate(speed); }
 static void a_tab(int i, int b) { (void)b; if (i < 0) subStyle = 1; else { subStyle = 0; player_tray_set_tab(i); } panV.pos = 0; panV2.pos = 0; }
 static void a_item(int c, int i) { player_tray_pick(c, i); keep(); if (player_tray_kind() == 3 || player_tray_kind() == 4) return; if (player_tray_kind() != 5 && panel == 1) {} }
 static void a_src(int i, int b) { (void)b; player_src_pick(i); }
@@ -635,15 +641,15 @@ void phone_player_draw(void) {
   tween_tick(&uiA, phDt); tween_tick(&panA, phDt);
   tween_to(&lockA, locked && app_now() - lockShownAt < 2.5 ? 1 : 0, 0.2f, EASE_CSS_EASE); tween_tick(&lockA, phDt);
   tween_tick(&bubA, phDt); tween_tick(&pressA, phDt); tween_tick(&btnA, phDt); tween_tick(&lvlA, phDt); tween_tick(&jumpA, phDt);
-  { extern int player_waiting_picture(void); double tn = player_time(); if (fabs(tn - lastT) > 0.001) movedAt = app_now(); lastT = tn;
+  { extern int player_waiting_picture(void); extern int player_seek_in_flight(void); double tn = player_time(); if (fabs(tn - lastT) > 0.001 || player_seek_in_flight()) movedAt = app_now(); lastT = tn;
     int fast = playing_local() || lastSeekFast;
     int seeking = !fast && (play || seekHeld) && app_now() - seekAt < 6 && app_now() - movedAt > 0.12; /* (a file, cached stretch, or paused seek: never a forced wait shown) */
     /* a seek on a playing uncached stream is under way from the tap until the film moves on from there:
        the wait shows at once and stays, never the play sign of the hold it is paused in; a pause by hand ends it */
     if (seekAt != lastSeek) { lastSeek = seekAt; pend = !fast && (play || seekHeld); mvFrom = 0; }
-    if (heldT >= 0 && (fabs(tn - heldT) < 1.5 || app_now() > heldUntil)) heldT = -1; /* outside uiA fade: heldT always clears even if controls auto-hid */
+    if (heldT >= 0 && ((!player_seek_in_flight() && app_now() - seekAt > 0.15) || fabs(tn - heldT) < 1.5 || app_now() > heldUntil)) heldT = -1; /* outside uiA fade: clears as soon as libVLC lands (even on keyframe snaps) */
     if (pend) { if (playTapAt > seekAt) pend = 0; /* (paused or played by hand meanwhile; never the player's own pause-and-go around the seek) */
-      else if (app_now() - movedAt < 0.6 && app_now() - seekAt > 0.6 && !seekHeld) { if (!mvFrom) mvFrom = app_now(); else if (app_now() - mvFrom > 0.7) pend = 0; } else mvFrom = 0; if (app_now() - seekAt > 90) pend = 0; } /* (the time may move a few times a second: gaps under 0.6 s are still moving; never held past 90 s) */ /* (moving again for a moment: landed) */
+      else if (!player_seek_in_flight() && app_now() - movedAt < 0.6 && app_now() - seekAt > 0.25 && !seekHeld) { if (!mvFrom) mvFrom = app_now(); else if (app_now() - mvFrom > 0.25) pend = 0; } else mvFrom = 0; if (app_now() - seekAt > 90) pend = 0; } /* (the time may move a few times a second: gaps under 0.6 s are still moving; never held past 90 s) */ /* (moving again for a moment: landed) */
     int w = player_live() && (play || pend) && (pend || (seeking && app_now() - seekAt > 0.25) || (player_waiting_picture() && app_now() - movedAt > 0.3)); if (!w) waitAt = 0; else if (seeking || pend) waitAt = app_now() - 1; /* after a seek: as soon as the picture is seen waiting */ /* the time moving again: gone at once, whatever the player still says */ else if (!waitAt) waitAt = app_now();
     tween_to(&waitA, w && app_now() - waitAt > 0.4 ? 1 : 0, w ? 0.15f : 0.12f, EASE_CSS_EASE); tween_tick(&waitA, phDt); } /* a wait that lasts (a quick one shows nothing) */
   if (seekDim.v > 0.01f) gfx_rect(0, 0, SB_W, SB_H, BLACK_A((int)(80 * seekDim.v))); /* a seek on its way: the film a little dimmed */
@@ -779,7 +785,7 @@ void phone_player_draw(void) {
       int want = (int)(100 * vBoost * f + 0.5f); if (cMode >= 4) want = 0; { extern int player_from_preview(void); if (player_from_preview()) want = (int)(100 * vBoost + 0.5f); } /* (a channel shrinking into its preview: its sound stays) */
       if (want != sentVol && (abs(want - sentVol) >= 2 || want == 0 || cMode == 0)) { sentVol = want; video_set_volume(want, 0); } }
     (void)cTX; } /* (the film itself never moves: the app's colour comes over it, app.c) */
-  { int landing = G.mode == 4 || G.mode == 1 || app_now() - seekAt < 0.6 || (heldT >= 0 && fabs(player_time() - heldT) > 1.5); /* chosen, sent, or the film not there yet */
+  { extern int player_seek_in_flight(void); int landing = G.mode == 4 || G.mode == 1 || player_seek_in_flight() || (heldT >= 0 && app_now() - seekAt < 0.6); /* chosen, sent, or libVLC still seeking */
     if (seekHeld && !landing && !player_waiting_picture()) { seekHeld = 0; video_play(); }
     if (!landing && !seekHeld) tween_to(&seekDim, 0, 0.3f, EASE_CSS_EASE); tween_tick(&seekDim, phDt); }
   prompt_draw(locked ? 0 : uiA.v * (1 - panA.v)); marks_credits_draw(locked ? 0 : uiA.v * (1 - panA.v)); notice_draw(locked ? 0 : uiA.v * (1 - panA.v)); panel_draw(); delay_card(); pos_card();

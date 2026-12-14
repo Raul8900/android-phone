@@ -48,13 +48,17 @@
 #include "core/hproxy.h"
 #ifdef SB_PHONE
 #include "core/vcache.h"
-static inline void vc_close(void) { vcache_close(); }
-static inline int  vc_active(void) { return vcache_active(); }
-static inline void vc_tick(void) { vcache_tick(); }
+static inline void      vc_close(void) { vcache_close(); }
+static inline int       vc_active(void) { return vcache_active(); }
+static inline void      vc_tick(void) { vcache_tick(); }
+static inline long long vc_ahead_bytes(void) { return vcache_ahead_bytes(); }
+static inline int       vc_starving(void) { return vcache_starving(); }
 #else
-static inline void vc_close(void) {}
-static inline int  vc_active(void) { return 0; }
-static inline void vc_tick(void) {}
+static inline void      vc_close(void) {}
+static inline int       vc_active(void) { return 0; }
+static inline void      vc_tick(void) {}
+static inline long long vc_ahead_bytes(void) { return -1; }
+static inline int       vc_starving(void) { return 0; }
 #endif
 #include "core/crashrep.h"
 #include "core/mp4chap.h"
@@ -1495,6 +1499,7 @@ static void apply_aspect(void) {
    episode too), back to 1x for a new title; not for trailers or live channels */
 static const float SPEEDS[6] = { 0.5f, 0.75f, 1, 1.25f, 1.5f, 2 };
 static float plRate = 1;
+void player_set_rate(float r) { plRate = r > 0.1f ? r : 1.0f; video_set_rate(plRate); }
 static int speed_idx(void) { for (int k = 0; k < 6; k++) if (fabsf(SPEEDS[k] - plRate) < 0.01f) return k; return 2; }
 static void speed_face(char *o, size_t cap) { snprintf(o, cap, "%g\xc3\x97", plRate); }
 static void next_speed(void) { plRate = SPEEDS[(speed_idx() + 1) % 6]; video_set_rate(plRate); }
@@ -1639,15 +1644,15 @@ static void pre_part(StreamGroup *g, int gi, void *ud) { (void)gi;
       int v = P.nx.binge[0] && !strcmp(s->binge, P.nx.binge) ? 1000 : likeness(s); if (!PR.has || v > PR.bs) { PR.bs = v; PR.best = *s; PR.has = 1; } }
   free(g->items); }
 static void pre_done(int total, void *ud) { (void)total; if (PR.stage != 1 || (unsigned)(uintptr_t)ud != PR.tok) return; PR.stage = 2;
-  if (PR.has) { mkvWantCues = 1; PR.m = mkv_open(PR.best.url, 0, 0); fprintf(stderr, "[player] next episode's previews: its stream found, reading its index\n"); } }
+  if (PR.has) { PR.m = mkv_open_keys(PR.best.url); fprintf(stderr, "[player] next episode's previews: its stream found, reading its index\n"); } }
 static void pre_tick(void) {
   if (PR.stage && strcmp(PR.forVid, P.vid)) pre_reset(); /* (another episode on: what was made ahead is kept, this one starts over) */
-  if (!P.next.has || P.isTrailer || live_bcast() || !prev_enabled() || P.isP2p) return;
+  if (!P.next.has || P.isTrailer || live_bcast() || !prev_enabled() || P.isP2p || vc_starving()) return;
   double d = dur(), t = video_time();
   if (PR.stage == 0 && d > 300 && t > d * 0.8 && P.live && strcmp(PR.vid, P.next.vid)) { /* (as next_auto will: the same addon, group and kind first) */
     snprintf(P.nx.info, sizeof P.nx.info, "%s", P.sname); snprintf(P.nx.url, sizeof P.nx.url, "%s", P.st.url[0] ? P.st.url : P.url); snprintf(P.nx.addon, sizeof P.nx.addon, "%s", P.saddon); snprintf(P.nx.binge, sizeof P.nx.binge, "%s", P.st.binge);
     PR.stage = 1; PR.has = 0; snprintf(PR.vid, sizeof PR.vid, "%s", P.next.vid); snprintf(PR.forVid, sizeof PR.forVid, "%s", P.vid); PR.tok++; sb_streams(P.type, P.next.vid, pre_part, pre_done, (void *)(uintptr_t)PR.tok); }
-  if (PR.stage == 2 && PR.m) { char k[300]; snprintf(k, sizeof k, "%s|%s|0|0", P.id, PR.vid); sp_prepare(PR.m, k); }
+  if (PR.stage == 2 && PR.m) { char k[300]; snprintf(k, sizeof k, "%s|%s|%.0f|0", P.id, PR.vid, PR.best.size); sp_prepare(PR.m, k); }
 }
 #endif
 static void next_auto(void) {
@@ -2371,8 +2376,10 @@ static void hand_snap(void) {
 static void hand_tick(float dt) { mo_tick(&handA, dt); if (handSnap.fbo && !handA.on && handA.v <= 0.001f) gfx_target_free(&handSnap); }
 static void hand_draw(void) { if (handSnap.fbo && handA.v > 0.001f) gfx_image(handSnap.tex, 0, 0, SB_W, SB_H, 0, WHITE_A((int)(255 * handA.v + .5f)), 0, 1, 1, 0); }
 static void np_stop(void);
+static double stallLastT = -1, stallBackAt, stallSameSince;
+static void stall_reset(void) { stallLastT = -1; stallBackAt = 0; stallSameSince = 0; }
 static void prepare(const char *vid, double startAt, int keepSubs) {
-  resumeMsg[0] = 0; loadGen++; np_stop(); P.wrong = 0; /* (the next episode's pictures made ahead: kept, this one opens with them) */
+  resumeMsg[0] = 0; loadGen++; np_stop(); stall_reset(); P.wrong = 0; /* (the next episode's pictures made ahead: kept, this one opens with them) */
   int again = P.open; char type[16]; snprintf(type, sizeof type, "%s", P.type);
   float artWas = again ? P.artA.v : 1; /* the art comes back from where it is (the page's .45 s), never at once */
   if (again && P.live && artWas < 0.999f) hand_snap();
@@ -2750,7 +2757,7 @@ int player_from_preview(void) { return P.open && !P.closing && P.fromPv && P.liv
 /* a channel grown from the page's preview (a phone): given back to it as it plays, no reload; the page's box takes it */
 int player_to_preview(int anim) { if (!player_from_preview()) return 0; if (!lpk_can_return(P.id)) { extern int ph_live_item(const char *id, Item *out); Item it; if (!ph_live_item(P.id, &it)) it = lib_item(); lpk_retarget(&it, P.st.url, &P.st); } if (!lpk_take_back(P.id)) return 0; extern void ph_live_returned(int anim); ph_live_returned(anim);
   fprintf(stderr, "[player] back into the preview as it plays\n"); hide_osd(); keepVideo = 1; finish_close(); video_set_volume(100, 250); return 1; }
-void player_close_swiped(void) { if (!P.open) return; if (player_to_preview(0)) return; /* (a channel from the preview: into it again, the swipe's own motion done) */ if (bestTok) { best_choose_cancel(bestTok); bestTok = 0; } save_progress(1); video_pause(); hls_conv_stop(); P.live = 0;
+void player_close_swiped(void) { if (!P.open) return; if (player_to_preview(0)) return; /* (a channel from the preview: into it again, the swipe's own motion done) */ if (bestTok) { best_choose_cancel(bestTok); bestTok = 0; } save_progress(1); video_pause(); if (plRate != 1) { plRate = 1; video_set_rate(1); } hls_conv_stop(); P.live = 0;
   accent_scope(SCR == SCR_DETAIL ? P.id : NULL, P.poster, P.logo); finish_close(); }
 #endif
 /* ---- per frame ---- */
@@ -2821,12 +2828,32 @@ static void loc_apply(void) {
 /* a picture that stopped while the TV still says "playing": the time runs on between the TV's reports, so a frozen
    playhead shows as the time pulled back by each report (or, where it is not run on, as a time that does not move) */
 static int stalled(VidState vs) {
-  static double lastT = -1, backAt, sameSince; double t = video_time(), n = now_();
-  if (vs != VID_PLAYING || P.seekT >= 0) { lastT = -1; backAt = 0; sameSince = 0; return 0; }
-  if (lastT >= 0) { if (t < lastT - 0.25 && t > lastT - 5) backAt = n; /* (a bigger jump is a seek) */
-    if (fabs(t - lastT) < 0.001) { if (!sameSince) sameSince = n; } else sameSince = 0; }
-  lastT = t;
-  return (backAt && n - backAt < 0.9) || (sameSince && n - sameSince > 0.5);
+  double t = video_time(), n = now_();
+  if (vs != VID_PLAYING || P.seekT >= 0) { stall_reset(); return 0; }
+  if (stallLastT >= 0) { if (t < stallLastT - 0.25 && t > stallLastT - 5) stallBackAt = n; /* (a bigger jump is a seek) */
+    if (fabs(t - stallLastT) < 0.001) { if (!stallSameSince) stallSameSince = n; } else stallSameSince = 0; }
+  stallLastT = t;
+  return (stallBackAt && n - stallBackAt < 0.9) || (stallSameSince && n - stallSameSince > 0.5);
+}
+static double stream_ahead_s(double t, double b) {
+  double vlcAhead = b > t ? b - t : 0.0;
+  if (vc_active()) {
+    if (vc_starving()) return 0.0;
+    long long ab = vc_ahead_bytes();
+    if (ab >= 0) {
+      double fsz = P.st.size > 0 ? P.st.size : P.size;
+      double d = dur();
+      double bps = (fsz > 0 && d > 60) ? (fsz / d) : (2.0 * 1024.0 * 1024.0);
+      double vcAhead = bps > 0 ? (double)ab / bps : 0.0;
+      return vcAhead > vlcAhead ? vcAhead : vlcAhead;
+    }
+  }
+#ifdef SB_PHONE
+  if (P.isP2p) return vlcAhead >= 1.4 ? 30.0 : vlcAhead;
+  return vlcAhead >= 1.4 ? -1.0 : 0.0;
+#else
+  return b > t ? b - t : -1.0;
+#endif
 }
 /* the viewer notice, asked as the picture comes (a trailer has none): IMDb's Parents Guide votes read as an age
    (any severe 16+, three severe 18+, moderate 13+, mild only 7+) and the reasons with how much; when the guide has
@@ -2992,22 +3019,22 @@ void player_tick(float dt) {
   /* Trakt: what plays, every frame (it decides when to tell; trailers and live broadcasts never) */
   if (!P.isTrailer && !live_bcast() && !wrong_file()) { int ep = episodic(); ScrobbleItem si = { P.type, P.id, P.name, P.year, ep ? P.season : -1, ep ? P.episode : -1 };
     scrobble_player(&si, vs == VID_PLAYING && video_live() ? 1 : paused() ? 2 : 0, video_time(), dur()); }
-  if (P.started && mkv && !P.isTrailer && (!P.isP2p || sp_torrents()) && !sp_active()) { static double spAt; if (now_() - spAt > 0.1) { spAt = now_(); double t0 = video_time(), b0 = video_buffered_end(); char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(prev_src_pick(), sk, P.isP2p || (!vc_active() && !strncmp(P.url, "http://127.0.0.1", 16)), live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t0, dur(), b0 > t0 ? b0 - t0 : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } } /* (seek previews not started yet: asked ten times a second, so they start the moment the index is in) */
+  if (P.started && mkv && !P.isTrailer && (!P.isP2p || sp_torrents()) && !sp_active()) { static double spAt; if (now_() - spAt > 0.1) { spAt = now_(); double t0 = video_time(), b0 = video_buffered_end(), fsz = P.st.size > 0 ? P.st.size : P.size; char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, fsz, dur()); sp_player_tick(prev_src_pick(), sk, P.isP2p || (!vc_active() && !strncmp(P.url, "http://127.0.0.1", 16)), live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t0, dur(), stream_ahead_s(t0, b0), (vs == VID_BUFFERING || vs == VID_LOADING || vc_starving()) && !P.pw.on, paused() || P.pw.on); } } /* (seek previews not started yet: asked ten times a second, so they start the moment the index is in) */
 #ifndef SB_PHONE
   { static double last = -9; static int was; double d = dur(); double f = P.seekT >= 0 ? P.seekT : P.hvOn && d > 0 ? P.hvP * d : -1; int on = f >= 0; /* the remote's scrub, or the pointer over the bar: its pictures first (told as it moves) */
     if (on != was || (on && fabs(f - last) > 0.4)) { sp_focus(f, 0); last = f; was = on; } }
 #endif
-  if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(); if (t > 0) P.lastPos = t;
+  if (P.started && now_() - P.posTick >= 1.0) { P.posTick = now_(); double t = video_time(), b = video_buffered_end(), ahead = stream_ahead_s(t, b); if (t > 0) P.lastPos = t;
     vc_tick();
-    if (mkv) mkv_set_pos(mkv, t, b > t ? b - t : -1);
-    if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, b > t ? b - t : -1); /* (SB_PREVSPIKE only: seek previews measured) */
+    if (mkv) mkv_set_pos(mkv, t, ahead);
+    if (mkv && !P.isTrailer) prevspike_tick(mkv, vs == VID_PLAYING && P.live, t, ahead); /* (SB_PREVSPIKE only: seek previews measured) */
 #ifdef SB_PHONE
     pre_tick();
 #endif
-    { char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, P.size, dur()); sp_player_tick(P.isTrailer || (P.isP2p && !sp_torrents()) ? NULL : prev_src_pick(), sk, P.isP2p || (!vc_active() && !strncmp(P.url, "http://127.0.0.1", 16)), live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t, dur(), b > t ? b - t : -1, (vs == VID_BUFFERING || vs == VID_LOADING) && !P.pw.on, paused() || P.pw.on); } /* seek previews: what plays and how it goes (a torrent or a download still coming: only near the playhead; a torrent on a TV: never) */
+    { double fsz = P.st.size > 0 ? P.st.size : P.size; char sk[300]; snprintf(sk, sizeof sk, "%s|%s|%.0f|%.0f", P.id, P.vid, fsz, dur()); sp_player_tick(P.isTrailer || (P.isP2p && !sp_torrents()) ? NULL : prev_src_pick(), sk, P.isP2p || (!vc_active() && !strncmp(P.url, "http://127.0.0.1", 16)), live_bcast() || !strcmp(P.type, "tv") || !strcmp(P.type, "channel"), t, dur(), ahead, (vs == VID_BUFFERING || vs == VID_LOADING || vc_starving()) && !P.pw.on, paused() || P.pw.on); } /* seek previews: what plays and how it goes (a torrent or a download still coming: only near the playhead; a torrent on a TV: never) */
     dts_tick();
     if (!P.isTrailer && (!P.embKnown || !P.mkvTracksOk || mkv_state(mkv) == MKV_FALLBACK)) load_emb_tracks(); /* until the file's list settles (the TV's own list may come late) */
-    if (P.isP2p) { p2p_pace(vs == VID_PLAYING, vs == VID_BUFFERING || vs == VID_LOADING, dur()); char ln[160]; int has = p2p_peer_line(ln, sizeof ln); snprintf(P.p2pLine, sizeof P.p2pLine, "%s", has ? ln : "");
+    if (P.isP2p) { int p2pBuf = vs == VID_BUFFERING || vs == VID_LOADING || video_settling() || stalled(vs); p2p_pace(vs == VID_PLAYING && !p2pBuf, p2pBuf, dur()); char ln[160]; int has = p2p_peer_line(ln, sizeof ln); snprintf(P.p2pLine, sizeof P.p2pLine, "%s", has ? ln : "");
       int waiting = (vs == VID_BUFFERING || vs == VID_LOADING) && !paused(); const char *why = p2p_wait_reason(waiting); /* one short reason under the ring once the wait is long */
       if (waiting && P.live && !strcmp(why, T("Waiting for the next pieces…"))) why = ""; /* mid-film the spinner says it alone */
       if (waiting && !P.failed) { if (strcmp(why, status)) set_status(why); } else if (vs == VID_PLAYING && status[0] && !P.failed) set_status(""); } }
@@ -3026,7 +3053,11 @@ void player_tick(float dt) {
   if (liveLoadAt > 0 && live_title() && !P.isTrailer && P.started && !P.live && !P.failed && !video_live() && now_() - liveLoadAt > (getenv("SB_LIVE_WAIT") ? atof(getenv("SB_LIVE_WAIT")) : LIVE_START_WAIT) + liveExtra + (video_load_completed() ? 6 : 0)) {
     liveLoadAt = 0; fprintf(stderr, "[player] the channel's stream did not start in %.0f s (%.0f s more for a held decoder)\n", LIVE_START_WAIT, liveExtra); if (liveExtra <= 0 && !video_load_completed()) live_host_failed(P.url); fail(T("This channel isn't answering right now")); vs = video_state(); }
   if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight\n"); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay) */
-  if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; asssubs_close(); picsubs_close(); pics_tex_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vc_close(); snprintf(P.url, sizeof P.url, "%s", P.alt); if (P.lastPos > 0) { P.startAt = P.lastPos; P.didResume = 0; P.live = 0; } P.httpSt = 0; P.sizeAns = 0; P.size = 0; P.sizeTxt[0] = 0; P.mp4Asked = 0; if (!P.isHls && !P.isTrailer && !strncmp(P.url, "http", 4)) { P.sizeTok = ++szTok; net_size(P.url, on_size, (void *)(uintptr_t)P.sizeTok); mkv = mkv_open(P.url, P.startAt > 0 ? P.startAt : 0, P.isP2p); } fprintf(stderr, "[player] error, the fallback URL (at %.0f s)\n", P.startAt); video_load(P.url); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
+  if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; stall_reset(); asssubs_close(); picsubs_close(); pics_tex_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } vc_close();
+#ifdef SB_PHONE
+      { extern void phone_player_stream_reset(void); phone_player_stream_reset(); }
+#endif
+      snprintf(P.url, sizeof P.url, "%s", P.alt); if (P.lastPos > 0) P.startAt = P.lastPos; P.didResume = 0; P.live = 0; P.liveT0 = 0; P.curAud = -1; P.autoAudDone = 0; P.autoSubDone = 0; P.seekT = -1; P.httpSt = 0; P.sizeAns = 0; P.size = 0; P.sizeTxt[0] = 0; P.mp4Asked = 0; if (!P.isHls && !P.isTrailer && !strncmp(P.url, "http", 4)) { P.sizeTok = ++szTok; net_size(P.url, on_size, (void *)(uintptr_t)P.sizeTok); mkvWantCues = prev_enabled() && !P.isP2p && sp_may_make(); mkvWantPics = pics_always() || pics_lg(); mkv = mkv_open(P.url, P.startAt > 0 ? P.startAt : 0, P.isP2p); if (mkv && !strncmp(P.curSub, "emb:", 4)) mkv_select(mkv, atoi(P.curSub + 4)); } fprintf(stderr, "[player] error, the fallback URL (at %.0f s)\n", P.startAt); video_load(P.url); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
   if (live_title() && !P.isTrailer && P.started && !P.live && !P.failed && P.vidAt && !video_live() && now_() - P.vidAt > 12) { P.vidAt = 0; fail(T("This channel isn't broadcasting right now")); }
@@ -4165,6 +4196,25 @@ int  player_osd_on(void) { return P.open && P.live && !P.closing && P.osd && P.m
 void player_toggle_play(void) { toggle(); show_osd(1); }
 void player_seek_dir(int dir) { seek_by(dir); show_osd(1); }
 double player_time(void) { return P.seekT >= 0 ? P.seekT : video_time(); }
+double player_seek_target(void) { return P.seekT; }
+int player_seek_in_flight(void) { return P.seekT >= 0 || video_settling(); }
+int player_mkv_time_to_off(double t, long long *offOut) {
+  if (!mkv || !offOut) return 0;
+  int nk = mkv_key_count(mkv);
+  if (nk < 1) return 0;
+  int lo = 0, hi = nk - 1, best = 0;
+  while (lo <= hi) {
+    int m = lo + (hi - lo) / 2;
+    double kt = 0;
+    if (!mkv_key_time(mkv, m, &kt)) return 0;
+    if (kt <= t) { best = m; lo = m + 1; }
+    else hi = m - 1;
+  }
+  long long st = -1; long sl = 0;
+  if (!mkv_key_where(mkv, best, &st, &sl) || st < 0) return 0;
+  *offOut = st;
+  return 1;
+}
 double player_size(void) { return P.size; }
 /* the same film from another source, from this moment (a download taking over the torrent it plays) */
 void player_switch_to(const Stream *st) { if (!P.open || P.closing) return; double t = player_time(); Stream s2 = *st; play_stream(&s2, P.vid, t > 1 ? t : 0); }
@@ -4275,7 +4325,7 @@ void player_back(void) { player_key(K_BACK, 1); player_key(K_BACK, 0); }
 
 /* Stats for nerds: what plays and how, a few short lines (n of them filled) */
 int player_nerd_lines(char (*out)[120], int max) {
-  if (!P.open || max < 1) return 0; int n = 0; double t = video_time(), d = dur(), buf = video_buffered_end() - t;
+  if (!P.open || max < 1) return 0; int n = 0; double t = video_time(), d = dur(), buf = stream_ahead_s(t, video_buffered_end()); if (buf < 0) buf = video_buffered_end() - t;
   const char *st = P.closing ? "closing" : !P.started ? "starting" : paused() ? "paused" : video_state() == VID_PLAYING ? "playing" : "waiting";
   snprintf(out[n++], 120, "player  %s  %d:%02d / %d:%02d", st, (int)t / 60, (int)t % 60, (int)d / 60, (int)d % 60);
   if (n < max) { char hdr[32] = "", fp[24] = ""; video_hdr(hdr, sizeof hdr); double fps = video_fps(); if (fps > 0) snprintf(fp, sizeof fp, " @ %.3g fps", fps);

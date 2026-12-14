@@ -77,7 +77,7 @@ typedef struct { int k; unsigned char *frame; long len; int focus; } Job;
 typedef struct Ctx {
   pthread_mutex_t mu; pthread_cond_t cv; int refs, stop;
   MkvSession *m; int nk; double *kt; Ent *e; char codec[32]; unsigned char *priv; long privLen; char key[200];
-  int partial, tor, torGo, torOut, strict; double torSince; /* tor: a torrent through the engine's preview reads (pieces far off only on a steady, healthy play, 96 at most) */
+  int partial, tor, torGo, torOut, strict, localVc; double torSince; /* tor: a torrent through the engine's preview reads; localVc: loopback vcache URL */
   double pos, dur, ahead, maxAhead, prevAhead, seekAt, nextBgAt, lastTick; int buffering, paused;
   double focusT; int focusOn, dense, dir;
   double slot; int W, H, hSet, tier, nDec, nDecT; double meanMs;                        /* tier 0 the whole grid, 1 the spread and the finger, 2 the finger only */
@@ -209,7 +209,14 @@ static long win_fit(Ctx *c) { int n = c->nfsz < 64 ? c->nfsz : 64; if (n < 4) re
 static void enqueue(Ctx *c, int k, unsigned char *fr, long fl, int focus) { if (c->nq < 32) { int at = c->nq; if (focus) { at = 0; while (at < c->nq && c->q[at].focus) at++; memmove(c->q + at + 1, c->q + at, sizeof(Job) * (c->nq - at)); } /* (the finger's pictures first, ahead of the fill) */
     c->q[at].k = k; c->q[at].frame = fr; c->q[at].len = fl; c->q[at].focus = focus; c->nq++; c->qBytes += fl; pthread_cond_broadcast(&c->cv); } else { free(fr); c->e[k].st = 0; } }
 static void went_ok(Ctx *c) { c->failRow = 0; c->backS = 0; int top = c->tight ? 1 : c->heavy ? 2 : 4; /* (a heavy film or a tight link: fewer readers beside the film) */ /* (four at most, paused too: a debrid account counts every connection, playback's with them; TorBox allows 8 in all) */ if (++c->clean >= 2 && c->lanes < top) { c->clean = 0; c->lanes++; } } /* (one more reader per 2 clean reads) */
-static void went_busy(Ctx *c, const char *why) { c->lanes = 1; c->clean = 0; c->backS = c->backS > 0 ? fmin(30, c->backS * 2) : 2; c->backUntil = mono() + c->backS; c->failRow++;
+static void went_busy(Ctx *c, const char *why, int localYield) {
+  c->lanes = 1; c->clean = 0;
+  if (localYield) {
+    c->backS = c->backS > 0 ? fmin(6, c->backS * 1.5) : 1.5;
+    c->backUntil = mono() + c->backS;
+    return; /* local vcache playhead-priority shedding: yield without tripping permanent failRow kill switch */
+  }
+  c->backS = c->backS > 0 ? fmin(30, c->backS * 2) : 2; c->backUntil = mono() + c->backS; c->failRow++;
   fprintf(stderr, "[seekprev] %s: one reader, waiting %.0f s\n", why, c->backS); if (c->failRow >= 5) { c->stop = 1; fprintf(stderr, "[seekprev] 5 refusals in a row: none for this film\n"); } }
 static void ensure_net(void) { if (!fnet) { pthread_mutex_lock(&poolMu); if (npool) fnet = pool[--npool]; pthread_mutex_unlock(&poolMu); } if (!fnet) fnet = net_range_new(); }
 #define BATCH 20
@@ -220,7 +227,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     int room = c->nq < 24 && c->qBytes < (sp_low_ram() ? 8L << 20 : 16L << 20); /* (by count and by bytes: 24 keyframes of a 4K remux are 25-70 MB) */
     double now = mono(); int focus = 0, k = room ? pick(c, &focus) : -1; if (room) c->exhausted = k < 0 && c->tier == 0 && !c->partial;
     if (!focus && c->capBytes > 0 && c->bytes >= c->capBytes) { static int said; if (!said) { said = 1; fprintf(stderr, "[seekprev] %ld MB read: no more background fill for this film (the finger still gets its pictures)\n", c->bytes >> 20); } k = -1; }
-    int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
+    int rcap = c->paused ? 4 : c->tor ? 2 : c->roomy ? 2 : 1; /* (playing: at most 2 readers beside the film/vcache; paused: more) */
     int ok = k >= 0 && me < c->lanes && me < rcap && now >= c->backUntil && (focus || may_fill(c, now)) && !(c->focusOn && !focus && me > 0) && !(c->got < 48 && (c->buffering || c->paused) && me > 0); /* (the film still loading: one reader only) */ /* (the finger down: only one reader goes on filling) */
     if (!ok) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 200000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; }
     long cap = sp_metered && sp_metered() ? METER_CAP : WIFI_CAP;
@@ -237,19 +244,13 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
       if (win < 131072) win = 131072; if (win > 2L << 20) win = 2L << 20;
       if (fb) lim = 8;
       long tot = 0; /* (a batch of about 4 MB at most, so it ends in seconds and a seek never waits on one) */
-#ifndef SB_PHONE
-      if (lim > 8) lim = 8; /* (a TV: 8 at most, so pictures keep coming every few seconds, never one long wait) */
-#endif
+      if (lim > 8) lim = 8; /* (8 at most, so pictures keep coming every few seconds and never saturate debrid links) */
       MkvAim am[BATCH]; char aim[BATCH]; int wt = 0, nAim = 0; /* (aim: a keyframe with no place in its Cluster, read where it most likely lies: small reads, so two of them count as one) */
       while (nb < BATCH && wt < lim * 2) { long long st; long sl; if (nb && (k = pick(c, &focus)) < 0) break; if ((fb ? !focus : c->focusOn) || !mkv_key_where(c->m, k, &st, &sl)) break; c->e[k].st = 1; ks[nb] = k; sts[nb] = st; npf[nb] = sl < 0;
         aim[nb] = sl < 0 && mkv_aim_start(c->m, k, &am[nb]); wt += aim[nb] && (c->paused || c->ahead < 0) ? 1 : 2; /* (twice as many only while nothing plays beside them) */ if (aim[nb]) { sts[nb] = am[nb].at; lns[nb] = am[nb].len; nAim++; nb++; tot += 256 * 1024; if (tot >= (4L << 20)) break; continue; }
         { int fit = c->nfsz >= 4 && (c->npl < 8 || c->npl2 * 10 < c->npl * 3); /* (no place known: the window most keyframes need once seen, the rest read on; 1 MB while unknown, or when the first window misses 30 %) */
           lns[nb] = sl < 0 ? (fit ? win + 65536 : (win > (1L << 20) ? win : (1L << 20))) : win + sl; } nb++;
-#ifndef SB_PHONE
         tot += lns[nb - 1]; if (tot >= (4L << 20)) break;
-#else
-        (void)tot;
-#endif
       } /* (a keyframe with no place in its Cluster: 1 MB of it, most such keyframes lie within) */
       if (nb < 2) { if (nb) { k = ks[0]; c->e[k].st = 0; } goto single; } /* (one alone, aimed or not: mkv_key_read does the same on its own) */ /* (only one to ask: the plain way) */
       pthread_mutex_unlock(&c->mu); ensure_net(); unsigned char *parts[BATCH]; long plen[BATCH]; int hs = 0; double r0 = mono();
@@ -274,7 +275,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
       if (getenv("SB_SPDBG")) { long fs = 0, ws = 0; int np = 0; for (int i = 0; i < nb; i++) { fs += fl[i]; ws += lns[i]; np += npf[i]; } fprintf(stderr, "[seekprev] batch of %d: %d pictures, %ld KB in %.0f ms (%d, HTTP %d); asked %ld KB, frames %ld KB, %d with no place, window %ld KB, misses %d/%d\n", nb, got, by / 1024, (mono() - r0) * 1000, e, hs, ws / 1024, fs / 1024, np, win / 1024, c->npl2, c->npl); }
       if (nAim && getenv("SB_SPDBG")) fprintf(stderr, "[seekprev] of them %d read where they should lie: %ld KB in %d more requests, %d walked the old way\n", nAim, aimBy / 1024, aimRounds, aimOld);
       for (int i = 0; i < nb; i++) { if (!fr_r[i]) { size_seen(c, fl[i]); enqueue(c, ks[i], fr[i], fl[i], fb); } else c->e[ks[i]].st = fr_r[i] == -3 || fr_r[i] == -4 ? 3 : 0; }
-      if (e == NR_BUSY) went_busy(c, "the server asks to slow down"); else if (e == NR_OK && got) went_ok(c); else if (e != NR_NORANGE && !toSingle) went_busy(c, "a read failed");
+      if (e == NR_BUSY) went_busy(c, "the server asks to slow down", c->localVc && hs == 503); else if (e == NR_OK && got) went_ok(c); else if (e != NR_NORANGE && !toSingle) went_busy(c, "a read failed", 0);
       if (e == NR_NORANGE && c->multi == 1) { if (++c->plain >= 2) { c->multi = 0; fprintf(stderr, "[seekprev] this server stopped answering many keyframes in one request: one at a time\n"); } } else if (e == NR_OK) c->plain = 0; /* (never the same batch asked again and again) */
       continue; }
     /* one keyframe: the finger's, a server that takes one range at a time, or one whose place in its Cluster is still to find */
@@ -284,7 +285,11 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
     if (getenv("SB_SPDBG")) fprintf(stderr, "[seekprev] read #%d k%d (%s): %ld KB in %.0f ms, frame %ld KB, r %d\n", me, k, focus ? "finger" : "fill", by / 1024, (mono() - rt0) * 1000, fl / 1024, r);
     pthread_mutex_lock(&c->mu); c->bytes += by;
     if (r && c->fails < 5) fprintf(stderr, "[seekprev] keyframe %d at %.0f s not read (%d, %ld B)\n", k, c->kt[k], r, by);
-    if (r == -1) { c->e[k].st = 0; went_busy(c, "a read failed"); continue; }
+    if (r == -1) { c->e[k].st = 0; int ly = 0;
+#ifdef SB_PHONE
+      if (c->localVc) { extern int vcache_starving(void); ly = vcache_starving() || c->buffering || c->ahead < 2.0; }
+#endif
+      went_busy(c, "a read failed", ly); continue; }
     if (r || c->stop) { free(fr); c->e[k].st = 3; c->fails++; if (r == -2 || (c->got == 0 && c->fails >= 3)) { c->stop = 1; fprintf(stderr, "[seekprev] its keyframes can't be read: none for this film\n"); } continue; }
     size_seen(c, fl); went_ok(c); if (c->tor && !near_play(c, c->kt[k])) c->torOut++; enqueue(c, k, fr, fl, focus);
   }
@@ -299,7 +304,7 @@ static void mem_thin(Ctx *c) { if (c->jpgMax <= 0 || c->jpgBytes <= c->jpgMax) r
     while (c->jpgBytes > c->jpgMax / 10 * 9) { int best = -1, prev = -1, cand = -1; double bestGap = 1e18, prevT = 0, candPrevT = 0;
       for (int i = 0; i < c->nk; i++) { if (c->e[i].st != 2 || !c->e[i].jpg) continue;
         if (cand >= 0) { double gap = c->kt[i] - candPrevT; if (gap < bestGap) { bestGap = gap; best = cand; } cand = -1; } /* (cand: a picture with one made before it; i is the one after) */
-        if (prev >= 0 && fabs(c->kt[i] - c->pos) > keep && !(c->focusOn && fabs(c->kt[i] - c->focusT) <= keep) && i != shownK) { cand = i; candPrevT = prevT; }
+        if (prev >= 0 && fabs(c->kt[i] - c->pos) > keep && !(c->focusOn && fabs(c->kt[i] - c->focusT) <= keep) && i != __atomic_load_n(&shownK, __ATOMIC_RELAXED)) { cand = i; candPrevT = prevT; }
         prev = i; prevT = c->kt[i]; }
       if (best < 0) break; c->jpgBytes -= c->e[best].len; free(c->e[best].jpg); c->e[best].jpg = NULL; c->e[best].len = 0; c->e[best].st = 4; let++; } }
   if (let) fprintf(stderr, "[seekprev] memory: %d pictures far from the playhead let go (%ld of %ld KB kept, at most %ld)\n", let, c->jpgBytes / 1024, was / 1024, c->jpgMax / 1024); }
@@ -445,7 +450,7 @@ int sp_torrents(void) { return prev_enabled() && !strcmp(store_get("seekPreviews
 static void ctx_close(void) { spHold = 0; /* (the film gone: no conversion of it to wait for) */ pthread_mutex_lock(&gmu); Ctx *c = cur; cur = NULL; pthread_mutex_unlock(&gmu); if (!c) return;
   pthread_mutex_lock(&c->mu); if (!c->partial || c->tor) cache_save(c); c->stop = 1; pthread_cond_broadcast(&c->cv);
   fprintf(stderr, "[seekprev] closed: %d pictures, %d none, %ld KB read in %.0f s, %.0f ms CPU each\n", c->got, c->fails, c->bytes / 1024, mono() - c->t0, c->meanMs); pthread_mutex_unlock(&c->mu); ctx_drop(c);
-  for (int i = 0; i < NTEX; i++) texKA[i] = -1; shownK = -1; }
+  for (int i = 0; i < NTEX; i++) texKA[i] = -1; __atomic_store_n(&shownK, -1, __ATOMIC_RELAXED); }
 void sp_close(void) { ctx_close(); }
 static void link_for(Ctx *c, double mbps);
 static void reuse_start(Ctx *c);
@@ -475,6 +480,7 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
     link_for(c, mbps);
     { long long lo = (mbps >= 35 ? 500LL : 300LL) << 20, cap = sz > 0 ? (long long)(sz * 0.10) : lo; if (cap < lo) cap = lo; if (cap > (800LL << 20)) cap = 800LL << 20; c->capBytes = (long)cap; } /* (a tenth of the file, 300 to 800 MB: some services count what is read) */ fprintf(stderr, "[seekprev] %.0f Mbit/s: a picture every %.0f s, at most %ld MB read\n", mbps, c->slot, c->capBytes >> 20); } /* (memory decides: the picture's width and how close the slots are) */
   snprintf(c->codec, sizeof c->codec, "%s", codec); snprintf(c->key, sizeof c->key, "%s", key ? key : ""); c->m = m; mkv_retain(m); c->nk = nk; c->partial = partial; c->t0 = mono(); c->seekAt = -10; c->guess = 192 * 1024;
+  c->localVc = !strncmp(mkv_url(m), "http://127.0.0.1:", 17) && strstr(mkv_url(m), "/v/") != NULL;
   for (int i = 0; i < RING; i++) c->ring[i].k = -1;
   if (partial && !prep && sp_torrents() && !strncmp(mkv_url(m), "http://127.0.0.1", 16)) { /* a torrent through the engine: its keyframes read as previews (lowest priority, never the playhead) */
     char u[600]; snprintf(u, sizeof u, "%s%spreview", mkv_url(m), strchr(mkv_url(m), '?') ? "&" : "?"); mkv_set_key_url(m, u); c->tor = 1; c->multi = 0; c->capBytes = 500L << 20; }
@@ -506,7 +512,7 @@ static void ctx_state(Ctx *c, double pos, double dur, double ahead, int bufferin
   { double st = step_s(); if (st != c->slot) { fprintf(stderr, "[seekprev] the seek step is %.0f s now: a picture every %.0f s\n", st, st); c->slot = st; } }
 #endif
   if (c->lastTick > 0 && !c->paused && fabs(pos - (c->pos + (now - c->lastTick))) > 5) c->seekAt = now; /* (a jump: a seek, its reading first) */
-  int steady = c->lastTick > 0 && c->playSince > 0 && now - c->playSince >= 10; /* (it had played on for 10 s: a buffering now is a real stall, not the start or a seek's own loading) */
+  int steady = c->lastTick > 0 && c->playSince > 0 && now - c->playSince >= 2; /* (played for 2 s+: a buffering now is a real stall, not the start or a seek's own loading) */
   if (c->lastTick <= 0 || paused || buffering || now - c->seekAt < 1) c->playSince = now; /* (since when it plays on without a pause, stall or seek) */
   if (buffering && !c->buffering && !paused && steady && now - c->seekAt > 3) { c->bufBack = c->bufBack > 0 ? fmin(300, c->bufBack * 2) : 30; c->fillUntil = now + c->bufBack; c->playSince = now; fprintf(stderr, "[seekprev] the film stalled: no fill for %.0f s\n", c->bufBack); } /* (a stall while it plays: the readers step back, longer each time) */
   if (paused && !c->paused && (!c->partial || c->tor)) cache_save(c); /* (paused: what's made kept, in case the app goes) */
@@ -575,7 +581,7 @@ int sp_done(void) { Ctx *c = cur ? cur : srcC; if (!c) return 0; pthread_mutex_l
   int d = (c->exhausted && !busy) || (c->capBytes > 0 && c->bytes >= c->capBytes) || c->stop; pthread_mutex_unlock(&c->mu); return d; } /* nothing more will be made in the background (all there is, or its reading limit) */
 int sp_progress(void) { double f = sp_progress_f(); if (f < 0) return -1; int p = (int)f; return f < 100 && p > 99 ? 99 : p; }
 int sp_may_make(void) { lib_ready(); return !apiKnown || api != NULL; } /* (asked as a film opens: a library still loading counts, its index is cheap) */
-void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) { if (t < 0) shownK = -1; return; } pthread_mutex_lock(&c->mu); if (t < 0) shownK = -1; if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
+void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) { if (t < 0) __atomic_store_n(&shownK, -1, __ATOMIC_RELAXED); return; } pthread_mutex_lock(&c->mu); if (t < 0) __atomic_store_n(&shownK, -1, __ATOMIC_RELAXED); if (t >= 0 && c->focusOn && fabs(t - c->focusT) > 0.2) c->dir = t > c->focusT ? 1 : -1; c->focusOn = t >= 0; if (t >= 0) c->focusT = t; c->dense = dense;
 #ifndef SB_PHONE
   if (t >= 0) { /* a TV: the row's places four steps either side unpacked ahead by the decoder (the nearest last, so
        first: the asks are taken newest first), so a slide finds them ready and the drawing never has to */
@@ -609,7 +615,7 @@ static int tex_out(Ctx *c, int slot, int k, int kb, int exact, double t, double 
   else { int q = 0; for (int i = 0; i < c->nWant; i++) if (c->wantRgb[i] == k) q = 1; if (!q) { if (c->nWant == 8) memmove(c->wantRgb, c->wantRgb + 1, 7 * sizeof(int)), c->nWant = 7; c->wantRgb[c->nWant++] = k; pthread_cond_broadcast(&c->cv); }
     if (texK >= 0 && texK < c->nk && fabs(c->kt[texK] - t) <= tol) { k = texK; exact = 0; ok = 1; } } /* (while its picture is unpacked: the one shown, if near) */
   if (ok) { int bt = c->barN >= 3 ? c->barT : 0, bb = c->barN >= 3 ? c->barB : 0; if (bt > H * 15 / 100) bt = H * 15 / 100; if (bb > H * 15 / 100) bb = H * 15 / 100; /* (never more than 15 % a side) */ /* (the bars cut off once 3 pictures agree: the rounded corners on the picture itself) */
-    out->tex = tex; out->w = W; out->h = H - bt - bb; out->exact = exact && k == kb; out->t = c->kt[k]; out->u1 = 1; out->v0 = (float)bt / texH; out->v1 = (float)(H - bb) / texH; out->k = k; if (slot == 1) shownK = k; }
+    out->tex = tex; out->w = W; out->h = H - bt - bb; out->exact = exact && k == kb; out->t = c->kt[k]; out->u1 = 1; out->v0 = (float)bt / texH; out->v1 = (float)(H - bb) / texH; out->k = k; if (slot == 1) __atomic_store_n(&shownK, k, __ATOMIC_RELAXED); }
   texA[slot] = tex; texKA[slot] = texK; texWA[slot] = texW; texHA[slot] = texH; texUse[slot] = mono(); return ok; }
 /* slot 1: the picture for t (the one a scrub lands on); 0 and 2: a neighbour, never the same picture as skip */
 int sp_get_at(double t, int slot, int skip, SpPic *out) {
@@ -639,9 +645,9 @@ int sp_get_cell(double t, double reach, int focus, SpPic *out) {
   if (k < 0 || (reach >= 0 && fabs(c->kt[k] - t) > reach)) { pthread_mutex_unlock(&c->mu); return 0; }
   int slot = -1; for (int i = 3; i < NTEX; i++) if (texKA[i] == k && texA[i]) slot = i;
   if (slot < 0) { slot = 3; for (int i = 4; i < NTEX; i++) if (texUse[i] < texUse[slot]) slot = i; }
-  int ok = tex_out(c, slot, k, kb, k == kb, t, -1, out); if (ok && focus) shownK = k; pthread_mutex_unlock(&c->mu); return ok; }
+  int ok = tex_out(c, slot, k, kb, k == kb, t, -1, out); if (ok && focus) __atomic_store_n(&shownK, k, __ATOMIC_RELAXED); pthread_mutex_unlock(&c->mu); return ok; }
 int sp_get(double t, SpPic *out) { return sp_get_at(t, 1, -1, out); }
-double sp_shown_t(void) { Ctx *c = cur; if (!c || shownK < 0 || shownK >= c->nk) return -1; return c->kt[shownK]; }
+double sp_shown_t(void) { Ctx *c = cur; int sk = __atomic_load_n(&shownK, __ATOMIC_RELAXED); if (!c || sk < 0 || sk >= c->nk) return -1; return c->kt[sk]; }
 void sp_dev_log(void) { Ctx *c = cur ? cur : srcC; static double t0, at; if (!c) { t0 = 0; return; } double now = mono(); if (!t0) t0 = now; if (now - at < 2) return; at = now; /* (development: SB_PREV_LOG) */
   double pf = sp_progress_f(); pthread_mutex_lock(&c->mu); int inq = c->nq, rd = 0; for (int i = 0; i < c->nk; i++) if (c->e[i].st == 1) rd++;
   fprintf(stderr, "[prevlog] %5.1f s  %5.1f %%  %4d made  %3d none  %6ld KB  queue %2d  reading %2d  stage %d%s  buffered %.0f%s\n", now - t0, pf, c->got, c->fails, c->bytes / 1024, inq, rd, c->ph, c->exhausted ? " (all asked)" : "", c->ahead, c->paused ? " paused" : "");
@@ -656,7 +662,8 @@ double sp_snap(double t) {
 #else
   double reach = 2.0; /* (a TV: where the remote aimed; a picture shown further off stands in, it never moves the seek) */
 #endif
-  if (shownK >= 0 && shownK < c->nk && c->e[shownK].st == 2 && fabs(c->kt[shownK] - t) <= reach) r = c->kt[shownK]; /* (lands on the picture shown only when it is close: a far one shown for speed is not where the finger is) */
+  int sk = __atomic_load_n(&shownK, __ATOMIC_RELAXED);
+  if (sk >= 0 && sk < c->nk && c->e[sk].st == 2 && fabs(c->kt[sk] - t) <= reach) r = c->kt[sk]; /* (lands on the picture shown only when it is close: a far one shown for speed is not where the finger is) */
   else { int k = key_at_or_before(c, t); if (t - c->kt[k] <= 1.5 && t >= c->kt[k]) r = c->kt[k]; }
   pthread_mutex_unlock(&c->mu); return r; }
 
